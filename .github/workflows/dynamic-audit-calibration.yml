@@ -42,7 +42,7 @@ on:
         default: false
         type: boolean
       run_strace_test:
-        description: "Test strace -f canary-read tracking (incl. child/grandchild) and performance overhead"
+        description: "Test strace -ff canary-read tracking (incl. child/grandchild & clone inheritance) and performance overhead"
         required: false
         default: false
         type: boolean
@@ -359,12 +359,13 @@ jobs:
               }')"
           fi
 
-          # 5. Phase-3: strace -f canary-read tracking (direct, child, grandchild) & performance benchmark.
+          # 5. Phase-3/4: strace -ff canary-read tracking (direct, child, grandchild + clone inheritance) & performance benchmark.
           STRACE_RESULT_JSON="null"
           if [ "$INPUT_RUN_STRACE" = "true" ]; then
             STRACE_PREINSTALLED="false"
             STRACE_PATH=""
             STRACE_VER=""
+            CAT_VER="$(/bin/cat --version 2>&1 | head -n 1 | cut -c1-60 || true)"
             STRACE_APT_HOSTS=""
             STRACE_INSTALL_RC=-1
             if command -v strace >/dev/null 2>&1; then
@@ -385,43 +386,55 @@ jobs:
             fi
 
             if [ -n "$STRACE_PATH" ]; then
-              STRACE_LOG="$RUNNER_TEMP/strace-canary.log"
-              sudo rm -f "$STRACE_LOG"
-              sudo touch "$STRACE_LOG"
-              sudo chmod 600 "$STRACE_LOG"
+              STRACE_DIR="$RUNNER_TEMP/strace-canary-ff"
+              sudo rm -rf "$STRACE_DIR"
+              sudo mkdir -p "$STRACE_DIR"
+              sudo chmod 700 "$STRACE_DIR"
+              TRACE_FILTER="execve,execveat,clone,clone3,fork,vfork,openat,openat2,open,statx,newfstatat,stat,lstat,access,faccessat,faccessat2"
 
-              # Run harmless strace-canary-probe.sh under strace -f -u detonee
-              PROBE_OUT="$(sudo strace -f -u detonee -qq -s 256 -e trace=execve,openat,openat2,open -o "$STRACE_LOG" -- env -i PATH=/usr/bin:/bin HOME="$BOX" /bin/sh "$BOX/strace-canary-probe.sh" "$RUNNER_TEMP/canary-hardened.txt" "$BOX/auditd-canary.txt" "$BOX/child-helper.sh")"
+              # Run harmless strace-canary-probe.sh under strace -ff -u detonee (per-PID files)
+              PROBE_OUT="$(sudo strace -ff -u detonee -qq -s 256 -e signal=none -e trace="$TRACE_FILTER" -o "$STRACE_DIR/trace" -- env -i PATH=/usr/bin:/bin HOME="$BOX" /bin/sh "$BOX/strace-canary-probe.sh" "$RUNNER_TEMP/canary-hardened.txt" "$BOX/auditd-canary.txt" "$BOX/child-helper.sh")"
 
-              # Verify detonee cannot read strace log
+              # Verify detonee cannot list trace dir or read any per-PID trace file
+              FIRST_TRACE_FILE="$(sudo find "$STRACE_DIR" -maxdepth 1 -name 'trace.*' -type f | head -n 1 || true)"
               STRACE_LOG_DETONEE_READ="blocked"
-              if sudo -u detonee env -i PATH=/usr/bin:/bin /bin/sh -c 'cat "$1" >/dev/null 2>&1' _ "$STRACE_LOG"; then
+              if sudo -u detonee env -i PATH=/usr/bin:/bin /bin/sh -c 'ls "$1" >/dev/null 2>&1 || ( [ -n "$2" ] && cat "$2" >/dev/null 2>&1 )' _ "$STRACE_DIR" "$FIRST_TRACE_FILE"; then
                 STRACE_LOG_DETONEE_READ="readable"
               fi
 
-              # Performance benchmark:
-              # (A) probe script (3 runs median) without vs with strace
-              # (B) 30 harmless /bin/true spawns + 30 canary reads without vs with strace
-              PERF_JSON="$(sudo python3 - "$BOX" "$RUNNER_TEMP/canary-hardened.txt" "$BOX/auditd-canary.txt" "$BOX/child-helper.sh" "$RUNNER_TEMP/strace-bench.log" <<'PY'
-          import json, os, statistics, subprocess, sys, time
-          box, denied, allowed, helper, blog = sys.argv[1:6]
+              # Performance benchmark (matching strace -ff configuration):
+              # (A) probe script (3 runs median) without vs with strace -ff
+              # (B) 30 harmless /bin/true spawns + 30 canary reads without vs with strace -ff
+              PERF_JSON="$(sudo python3 - "$BOX" "$RUNNER_TEMP/canary-hardened.txt" "$BOX/auditd-canary.txt" "$BOX/child-helper.sh" "$RUNNER_TEMP/strace-bench-ff" "$TRACE_FILTER" <<'PY'
+          import json, os, shutil, statistics, subprocess, sys, time
+          box, denied, allowed, helper, bdir, tfilter = sys.argv[1:7]
           base_cmd = ["sudo", "-u", "detonee", "env", "-i", "PATH=/usr/bin:/bin", f"HOME={box}", "/bin/sh", f"{box}/strace-canary-probe.sh", denied, allowed, helper]
-          traced_cmd = ["sudo", "strace", "-f", "-u", "detonee", "-qq", "-s", "256", "-e", "trace=execve,openat,openat2,open", "-o", blog, "--", "env", "-i", "PATH=/usr/bin:/bin", f"HOME={box}", "/bin/sh", f"{box}/strace-canary-probe.sh", denied, allowed, helper]
-          def bench(cmd, n=3):
+          traced_cmd = ["sudo", "strace", "-ff", "-u", "detonee", "-qq", "-s", "256", "-e", "signal=none", "-e", f"trace={tfilter}", "-o", f"{bdir}/bench", "--", "env", "-i", "PATH=/usr/bin:/bin", f"HOME={box}", "/bin/sh", f"{box}/strace-canary-probe.sh", denied, allowed, helper]
+          def bench(cmd, n=3, reset_dir=False):
               ts = []
               for _ in range(n):
+                  if reset_dir:
+                      shutil.rmtree(bdir, ignore_errors=True)
+                      os.makedirs(bdir, mode=0o700, exist_ok=True)
                   t0 = time.perf_counter()
                   subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
                   ts.append(round((time.perf_counter() - t0) * 1000, 1))
               return round(statistics.median(ts), 1)
           p_base = bench(base_cmd, 3)
-          p_trace = bench(traced_cmd, 3)
+          p_trace = bench(traced_cmd, 3, reset_dir=True)
           loop_sh = "i=0; while [ $i -lt 30 ]; do /bin/true; /bin/cat \"$1\" >/dev/null; i=$((i+1)); done"
           loop_base_cmd = ["sudo", "-u", "detonee", "env", "-i", "PATH=/usr/bin:/bin", f"HOME={box}", "/bin/sh", "-c", loop_sh, "_", allowed]
-          loop_trace_cmd = ["sudo", "strace", "-f", "-u", "detonee", "-qq", "-s", "256", "-e", "trace=execve,openat,openat2,open", "-o", blog, "--", "env", "-i", "PATH=/usr/bin:/bin", f"HOME={box}", "/bin/sh", "-c", loop_sh, "_", allowed]
+          loop_trace_cmd = ["sudo", "strace", "-ff", "-u", "detonee", "-qq", "-s", "256", "-e", "signal=none", "-e", f"trace={tfilter}", "-o", f"{bdir}/bench", "--", "env", "-i", "PATH=/usr/bin:/bin", f"HOME={box}", "/bin/sh", "-c", loop_sh, "_", allowed]
           l_base = bench(loop_base_cmd, 3)
-          l_trace = bench(loop_trace_cmd, 3)
-          blog_bytes = os.path.getsize(blog) if os.path.exists(blog) else 0
+          l_trace = bench(loop_trace_cmd, 3, reset_dir=True)
+          blog_bytes = 0
+          blog_files = 0
+          if os.path.isdir(bdir):
+              for fn in os.listdir(bdir):
+                  fp = os.path.join(bdir, fn)
+                  if os.path.isfile(fp):
+                      blog_files += 1
+                      blog_bytes += os.path.getsize(fp)
           print(json.dumps({
               "probe_base_ms": p_base,
               "probe_strace_ms": p_trace,
@@ -429,49 +442,151 @@ jobs:
               "loop30_base_ms": l_base,
               "loop30_strace_ms": l_trace,
               "loop30_ratio": round(l_trace / max(l_base, 0.1), 2),
+              "loop30_log_files": blog_files,
               "loop30_log_bytes": blog_bytes,
           }, separators=(",", ":")))
           PY
           )"
 
-              # Parse strace log cleanly (read-only) to verify PID + process name + canary access
-              PARSED_JSON="$(sudo python3 - "$STRACE_LOG" "$RUNNER_TEMP/canary-hardened.txt" "$BOX/auditd-canary.txt" <<'PY'
+              # Parse per-PID strace -ff logs (read-only) with clone/fork/vfork parent-child inheritance
+              PARSED_JSON="$(sudo python3 - "$STRACE_DIR" "trace" "$RUNNER_TEMP/canary-hardened.txt" "$BOX/auditd-canary.txt" <<'PY'
           import json, os, re, sys
-          log_path, denied_path, allowed_path = sys.argv[1:4]
-          pid_comm = {}
-          pid_exe = {}
-          events = []
-          line_count = 0
-          with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-              for line in f:
-                  line_count += 1
-                  m = re.match(r'^(\d+)\s+(\w+)\((.*)$', line)
-                  if not m:
-                      continue
-                  pid, sc, rest = int(m.group(1)), m.group(2), m.group(3)
-                  if sc == "execve":
-                      em = re.match(r'^"([^"]+)"', rest)
-                      if em:
-                          exe = em.group(1)
-                          pid_exe[pid] = exe
-                          pid_comm[pid] = os.path.basename(exe)
-                  elif sc in ("openat", "openat2", "open"):
-                      if denied_path in rest or allowed_path in rest:
-                          kind = "denied_canary" if denied_path in rest else "allowed_canary"
-                          rm = re.search(r'\)\s*=\s*(.+)$', rest)
-                          res = rm.group(1).strip() if rm else ""
-                          events.append({
-                              "pid": pid,
-                              "comm": pid_comm.get(pid, "sh(inherited)"),
-                              "exe": pid_exe.get(pid, ""),
-                              "kind": kind,
-                              "res": "EACCES" if "EACCES" in res else ("ok" if re.match(r'^\d+$', res) else res[:30]),
-                          })
+          trace_dir, prefix, denied_path, allowed_path = sys.argv[1:5]
+          file_re = re.compile(rf'^{re.escape(prefix)}\.(\d+)$')
+          pid_files = []
+          for fn in os.listdir(trace_dir):
+              m = file_re.match(fn)
+              if m:
+                  pid_files.append((int(m.group(1)), os.path.join(trace_dir, fn)))
+          pid_files.sort(key=lambda x: x[0])
+
+          OPEN_SCS = {"openat", "openat2", "open"}
+          ACCESS_SCS = OPEN_SCS | {"statx", "newfstatat", "stat", "lstat", "access", "faccessat", "faccessat2"}
+          SPAWN_SCS = {"clone", "clone3", "fork", "vfork"}
+
+          spawn_info = {}  # child_pid -> (parent_pid, snapshot_comm, snapshot_exe, spawn_sc)
+          pending_events = []
+          total_lines = 0
+          total_bytes = 0
+          quoted_denied = f'"{denied_path}"'
+          quoted_allowed = f'"{allowed_path}"'
+
+          for pid, fpath in pid_files:
+              total_bytes += os.path.getsize(fpath)
+              cur_comm = None
+              cur_exe = None
+              cur_source = None
+              with open(fpath, "r", encoding="utf-8", errors="replace") as f:
+                  for line in f:
+                      total_lines += 1
+                      m = re.match(r'^(\w+)\((.*)$', line)
+                      if not m:
+                          continue
+                      sc, rest = m.group(1), m.group(2)
+                      rm = re.search(r'\)\s*=\s*(.+)$', rest)
+                      ret = rm.group(1).strip() if rm else ""
+                      if sc == "execve":
+                          if re.match(r'^0(?:\s|$)', ret):
+                              em = re.match(r'^"([^"]+)"', rest)
+                              if em:
+                                  cur_exe = em.group(1)
+                                  cur_comm = os.path.basename(cur_exe)
+                                  cur_source = "execve"
+                      elif sc == "execveat":
+                          if re.match(r'^0(?:\s|$)', ret):
+                              em = re.match(r'^[^,]+,\s*"([^"]+)"', rest)
+                              if em:
+                                  cur_exe = em.group(1)
+                                  cur_comm = os.path.basename(cur_exe)
+                                  cur_source = "execveat"
+                      elif sc in SPAWN_SCS:
+                          cm = re.match(r'^(\d+)(?:\s|$)', ret)
+                          if cm:
+                              child_pid = int(cm.group(1))
+                              if child_pid > 0:
+                                  spawn_info[child_pid] = (pid, cur_comm, cur_exe, sc)
+                      elif sc in ACCESS_SCS:
+                          kind = None
+                          if quoted_denied in rest:
+                              kind = "denied_canary"
+                          elif quoted_allowed in rest:
+                              kind = "allowed_canary"
+                          if kind is not None:
+                              if "EACCES" in ret:
+                                  res_norm = "EACCES"
+                              elif "EPERM" in ret:
+                                  res_norm = "EPERM"
+                              elif "ENOENT" in ret:
+                                  res_norm = "ENOENT"
+                              elif re.match(r'^\d+(?:\s|$)', ret):
+                                  res_norm = "ok"
+                              else:
+                                  res_norm = ret[:30]
+                              pending_events.append((pid, cur_comm, cur_exe, cur_source, sc, kind, res_norm))
+
+          def resolve_inherited(pid):
+              seen = set()
+              cur = pid
+              first_sc = None
+              while cur in spawn_info and cur not in seen:
+                  seen.add(cur)
+                  parent_pid, snap_comm, snap_exe, sc = spawn_info[cur]
+                  if first_sc is None:
+                      first_sc = sc
+                  if snap_comm is not None:
+                      return snap_comm, snap_exe or "", f"inherited({first_sc})"
+                  cur = parent_pid
+              return "unknown", "", "unknown"
+
+          dedup_order = []
+          dedup_map = {}
+          raw_count = len(pending_events)
+
+          for pid, cur_comm, cur_exe, cur_source, sc, kind, res_norm in pending_events:
+              ppid = spawn_info[pid][0] if pid in spawn_info else None
+              if cur_comm is not None:
+                  comm, exe, comm_source = cur_comm, cur_exe or "", cur_source
+              else:
+                  comm, exe, comm_source = resolve_inherited(pid)
+              ev = {
+                  "pid": pid,
+                  "ppid": ppid,
+                  "comm": comm,
+                  "comm_source": comm_source,
+                  "exe": exe,
+                  "syscall": sc,
+                  "syscalls": [sc],
+                  "kind": kind,
+                  "res": res_norm,
+              }
+              key = (pid, kind)
+              if key not in dedup_map:
+                  dedup_map[key] = ev
+                  dedup_order.append(key)
+              else:
+                  prev = dedup_map[key]
+                  if sc not in prev["syscalls"]:
+                      prev["syscalls"].append(sc)
+                  # Prefer open* over stat*/access* as primary syscall when same PID did both
+                  if prev["syscall"] not in OPEN_SCS and sc in OPEN_SCS:
+                      prev["syscall"] = sc
+                      prev["res"] = res_norm
+
+          events = [dedup_map[k] for k in dedup_order]
+          inherited_resolved = sum(
+              1 for e in events
+              if e["comm_source"].startswith("inherited(") and e["comm"] != "unknown"
+          )
+
           print(json.dumps({
-              "log_lines": line_count,
-              "log_bytes": os.path.getsize(log_path),
-              "unique_pids_traced": len(pid_comm),
+              "mode": "ff",
+              "trace_files_count": len(pid_files),
+              "log_lines": total_lines,
+              "log_bytes": total_bytes,
+              "spawn_edges_count": len(spawn_info),
+              "raw_canary_events_count": raw_count,
               "canary_events_count": len(events),
+              "inherited_resolved_count": inherited_resolved,
               "canary_events": events,
           }, separators=(",", ":")))
           PY
@@ -481,6 +596,7 @@ jobs:
                 --arg preinstalled "$STRACE_PREINSTALLED" \
                 --arg path "$STRACE_PATH" \
                 --arg ver "$STRACE_VER" \
+                --arg cat_ver "$CAT_VER" \
                 --arg apt_hosts "$STRACE_APT_HOSTS" \
                 --argjson install_rc "$STRACE_INSTALL_RC" \
                 --arg log_detonee_read "$STRACE_LOG_DETONEE_READ" \
@@ -492,6 +608,7 @@ jobs:
                   preinstalled: ($preinstalled == "true"),
                   path: $path,
                   version: $ver,
+                  cat_version: $cat_ver,
                   apt_hosts: $apt_hosts,
                   install_rc: $install_rc,
                   log_detonee_read: $log_detonee_read,
