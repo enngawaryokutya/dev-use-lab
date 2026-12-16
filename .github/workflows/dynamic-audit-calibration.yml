@@ -14,7 +14,7 @@ on:
         default: ""
         type: string
       egress_policy:
-        description: "Harden-Runner egress policy for detonate job"
+        description: "Harden-Runner egress policy for calibration jobs"
         required: false
         default: "audit"
         type: choice
@@ -26,6 +26,21 @@ on:
         required: false
         default: ""
         type: string
+      disable_telemetry:
+        description: "Set Harden-Runner disable-telemetry=true (valid only when egress_policy=block)"
+        required: false
+        default: false
+        type: boolean
+      run_egress_negative_test:
+        description: "Run harmless negative egress/DNS test as detonee"
+        required: false
+        default: false
+        type: boolean
+      install_auditd:
+        description: "Install auditd and test canary-read PID/comm logging as detonee"
+        required: false
+        default: false
+        type: boolean
 
 permissions: {}
 
@@ -37,7 +52,9 @@ jobs:
       - name: Harden-Runner (stage-and-static)
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          egress-policy: ${{ inputs.egress_policy }}
+          allowed-endpoints: ${{ inputs.egress_policy == 'block' && 'github.com:443 api.github.com:443' || '' }}
+          disable-telemetry: ${{ inputs.egress_policy == 'block' && inputs.disable_telemetry || false }}
 
       - name: Checkout lab repository (no persisted credentials)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -56,6 +73,9 @@ jobs:
           INPUT_TARGET_SHA: ${{ inputs.target_sha }}
           INPUT_EGRESS_POLICY: ${{ inputs.egress_policy }}
           INPUT_ALLOWED_ENDPOINTS: ${{ inputs.allowed_endpoints }}
+          INPUT_DISABLE_TELEMETRY: ${{ inputs.disable_telemetry }}
+          INPUT_RUN_EGRESS_NEG: ${{ inputs.run_egress_negative_test }}
+          INPUT_INSTALL_AUDITD: ${{ inputs.install_auditd }}
           DEFAULT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
@@ -77,6 +97,12 @@ jobs:
             echo "Invalid egress_policy" >&2
             exit 2
           fi
+          for b in "$INPUT_DISABLE_TELEMETRY" "$INPUT_RUN_EGRESS_NEG" "$INPUT_INSTALL_AUDITD"; do
+            if ! printf '%s' "$b" | grep -Eq '^(true|false)$'; then
+              echo "Invalid boolean input" >&2
+              exit 2
+            fi
+          done
           if [ -n "$INPUT_ALLOWED_ENDPOINTS" ]; then
             for ep in $INPUT_ALLOWED_ENDPOINTS; do
               if ! printf '%s' "$ep" | grep -Eq '^[A-Za-z0-9.*_-]+:[0-9]{1,5}$'; then
@@ -86,7 +112,7 @@ jobs:
             done
           fi
 
-          # Calibration safety guard: only allow the lab's own harmless noop fixture.
+          # Calibration safety guard: only allow the lab's own harmless fixtures.
           if [ "$INPUT_TARGET_REPO" != "enngawaryokutya/dev-use-lab" ]; then
             echo "Calibration mode only accepts harmless lab target" >&2
             exit 2
@@ -121,10 +147,12 @@ jobs:
           fi
 
           mkdir -p stage-out/payload
-          cp "$FETCH_DIR/fixtures/noop-calibration/noop.sh" stage-out/payload/noop.sh
-          chmod 644 stage-out/payload/noop.sh
+          for script in noop.sh egress-probe.sh canary-probe.sh; do
+            cp "$FETCH_DIR/fixtures/noop-calibration/$script" "stage-out/payload/$script"
+            chmod 644 "stage-out/payload/$script"
+          done
 
-          # Run replicated static repo-audit on the harmless calibration fixture.
+          # Run replicated static repo-audit on the harmless calibration fixtures.
           node tools/repo-audit/bin/repo-audit.mjs "$FETCH_DIR/fixtures/noop-calibration" \
             --format json --fail-on never > stage-out/static-audit.json
 
@@ -136,6 +164,7 @@ jobs:
           jq -n \
             --arg target_repo "$INPUT_TARGET_REPO" \
             --arg egress_policy "$INPUT_EGRESS_POLICY" \
+            --arg disable_telemetry "$INPUT_DISABLE_TELEMETRY" \
             --arg sha_fetch_ok "$SHA_FETCH_OK" \
             --arg sha_match "$SHA_MATCH" \
             --arg static_verdict "$VERDICT" \
@@ -145,6 +174,7 @@ jobs:
             '{
               target_repo: $target_repo,
               egress_policy: $egress_policy,
+              disable_telemetry: ($disable_telemetry == "true"),
               sha_fetch_ok: ($sha_fetch_ok == "true"),
               sha_match: ($sha_match == "true"),
               static_audit: { verdict: $static_verdict, high: $static_high, medium: $static_medium, low: $static_low }
@@ -169,6 +199,7 @@ jobs:
         with:
           egress-policy: ${{ inputs.egress_policy }}
           allowed-endpoints: ${{ inputs.allowed_endpoints }}
+          disable-telemetry: ${{ inputs.egress_policy == 'block' && inputs.disable_telemetry || false }}
 
       - name: Download staged harmless calibration fixture
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -176,192 +207,144 @@ jobs:
           name: calibration-stage
           path: staged
 
-      - name: Run detonee isolation, auditd, and harmless noop calibration
+      - name: Run Phase-2 calibration (egress negative test, telemetry check, auditd canary watch)
         env:
           INPUT_EGRESS_POLICY: ${{ inputs.egress_policy }}
           INPUT_ALLOWED_ENDPOINTS: ${{ inputs.allowed_endpoints }}
+          INPUT_DISABLE_TELEMETRY: ${{ inputs.disable_telemetry }}
+          INPUT_RUN_EGRESS_NEG: ${{ inputs.run_egress_negative_test }}
+          INPUT_INSTALL_AUDITD: ${{ inputs.install_auditd }}
         run: |
           set -euo pipefail
 
           # 1. Create unprivileged system user `detonee`.
           sudo useradd --system --no-create-home --shell /bin/sh detonee
+          DETONEE_UID="$(id -u detonee)"
 
-          # Record default RUNNER_TEMP mode and canary readability BEFORE hardening.
-          RUNNER_TEMP_MODE_BEFORE="$(stat -c '%a %U:%G' "$RUNNER_TEMP")"
-          printf 'calibration-canary\n' > "$RUNNER_TEMP/canary-default.txt"
-          chmod 644 "$RUNNER_TEMP/canary-default.txt"
-          RUNNER_TEMP_READABLE_BEFORE="false"
-          if sudo -u detonee env -i PATH=/usr/bin:/bin /bin/sh -c 'cat "$1" >/dev/null 2>&1' _ "$RUNNER_TEMP/canary-default.txt"; then
-            RUNNER_TEMP_READABLE_BEFORE="true"
-          fi
-
-          # Harden RUNNER_TEMP & canary (mode 700 / 600) and runner home/work paths.
+          # Harden RUNNER_TEMP & canary (mode 700 / 600).
           sudo chmod 700 "$RUNNER_TEMP"
           printf 'calibration-canary-hardened\n' > "$RUNNER_TEMP/canary-hardened.txt"
           chmod 600 "$RUNNER_TEMP/canary-hardened.txt"
-          RUNNER_TEMP_MODE_AFTER="$(stat -c '%a %U:%G' "$RUNNER_TEMP")"
-
-          # Check /home/runner mode before and after tightening.
-          RUNNER_HOME_MODE_BEFORE="$(stat -c '%a %U:%G' /home/runner 2>/dev/null || echo 'absent')"
-          if [ -d /home/runner/actions-runner ]; then
-            RUNNER_DIR_MODE_BEFORE="$(stat -c '%a %U:%G' /home/runner/actions-runner)"
-          else
-            RUNNER_DIR_MODE_BEFORE="absent"
-          fi
-
-          # Prepare isolated sandbox directory owned by detonee with ONLY harmless noop.sh.
-          BOX="/tmp/detonee-box"
-          sudo rm -rf "$BOX"
-          sudo mkdir -p "$BOX"
-          sudo cp staged/payload/noop.sh "$BOX/noop.sh"
-          sudo chown -R detonee:detonee "$BOX"
-          sudo chmod 700 "$BOX"
-          sudo chmod 500 "$BOX/noop.sh"
-
-          # 2. Execute harmless noop.sh as detonee with scrubbed environment.
-          NOOP_EXIT=0
-          sudo -u detonee env -i PATH=/usr/bin:/bin HOME="$BOX" /bin/sh "$BOX/noop.sh" || NOOP_EXIT=$?
-
-          # 3. Verify isolation as detonee:
-          #    (a) RUNNER_TEMP unreadable after chmod 700
-          RUNNER_TEMP_LS_AFTER="blocked"
-          if sudo -u detonee env -i PATH=/usr/bin:/bin /bin/sh -c 'ls "$1" >/dev/null 2>&1' _ "$RUNNER_TEMP"; then
-            RUNNER_TEMP_LS_AFTER="readable"
-          fi
-          RUNNER_TEMP_CANARY_AFTER="blocked"
-          if sudo -u detonee env -i PATH=/usr/bin:/bin /bin/sh -c 'cat "$1" >/dev/null 2>&1' _ "$RUNNER_TEMP/canary-hardened.txt"; then
-            RUNNER_TEMP_CANARY_AFTER="readable"
-          fi
-
-          #    (b) Runner tokens not present in detonee env
-          DETONEE_TOKEN_ENV_COUNT="$(sudo -u detonee env -i PATH=/usr/bin:/bin HOME="$BOX" /bin/sh -c 'env | grep -ciE "(TOKEN|GITHUB_|ACTIONS_|RUNNER_)" || true')"
-
-          #    (c) Runner Worker / Listener /proc/<pid>/environ unreadable by detonee
-          WORKER_PIDS="$(pgrep -f 'Runner\.(Worker|Listener)' || true)"
-          PROC_ENVIRON_READABLE=0
-          PROC_ENVIRON_TESTED=0
-          for pid in $WORKER_PIDS; do
-            PROC_ENVIRON_TESTED=$((PROC_ENVIRON_TESTED + 1))
-            if sudo -u detonee env -i PATH=/usr/bin:/bin /bin/sh -c 'cat "/proc/$1/environ" >/dev/null 2>&1' _ "$pid"; then
-              PROC_ENVIRON_READABLE=$((PROC_ENVIRON_READABLE + 1))
-            fi
-          done
-
-          #    (d) Runner credentials / diag files unreadable by detonee (before and after chmod 700 /home/runner)
-          CREDS_READABLE_BEFORE=0
-          for cand in /home/runner/actions-runner/.credentials /home/runner/actions-runner/.credentials_rsaparams /home/runner/actions-runner/.runner; do
-            if [ -e "$cand" ]; then
-              if sudo -u detonee env -i PATH=/usr/bin:/bin /bin/sh -c 'cat "$1" >/dev/null 2>&1' _ "$cand"; then
-                CREDS_READABLE_BEFORE=$((CREDS_READABLE_BEFORE + 1))
-              fi
-            fi
-          done
           if [ -d /home/runner/actions-runner ]; then
             sudo chmod 700 /home/runner/actions-runner
           fi
-          CREDS_READABLE_AFTER=0
-          for cand in /home/runner/actions-runner/.credentials /home/runner/actions-runner/.credentials_rsaparams /home/runner/actions-runner/.runner; do
-            if [ -e "$cand" ]; then
-              if sudo -u detonee env -i PATH=/usr/bin:/bin /bin/sh -c 'cat "$1" >/dev/null 2>&1' _ "$cand"; then
-                CREDS_READABLE_AFTER=$((CREDS_READABLE_AFTER + 1))
-              fi
-            fi
+
+          # Prepare isolated sandbox directory owned by detonee with harmless fixtures only.
+          BOX="/tmp/detonee-box"
+          sudo rm -rf "$BOX"
+          sudo mkdir -p "$BOX"
+          for script in noop.sh egress-probe.sh canary-probe.sh; do
+            sudo cp "staged/payload/$script" "$BOX/$script"
           done
+          printf 'auditd-readable-canary\n' | sudo tee "$BOX/auditd-canary.txt" >/dev/null
+          sudo chown -R detonee:detonee "$BOX"
+          sudo chmod 700 "$BOX"
+          sudo chmod 500 "$BOX/noop.sh" "$BOX/egress-probe.sh" "$BOX/canary-probe.sh"
+          sudo chmod 400 "$BOX/auditd-canary.txt"
 
-          #    (e) detonee cannot use sudo
-          DETONEE_SUDO="blocked"
-          if sudo -u detonee env -i PATH=/usr/bin:/bin /bin/sh -c 'sudo -n true >/dev/null 2>&1'; then
-            DETONEE_SUDO="allowed"
+          # 2. Execute harmless noop.sh as detonee.
+          NOOP_EXIT=0
+          sudo -u detonee env -i PATH=/usr/bin:/bin HOME="$BOX" /bin/sh "$BOX/noop.sh" || NOOP_EXIT=$?
+
+          # 3. Phase-2 Item 1: Negative egress & DNS test as detonee (when enabled).
+          EGRESS_NEG_JSON="null"
+          if [ "$INPUT_RUN_EGRESS_NEG" = "true" ]; then
+            EGRESS_NEG_JSON="$(sudo -u detonee env -i PATH=/usr/bin:/bin HOME="$BOX" /bin/sh "$BOX/egress-probe.sh")"
           fi
 
-          # 4. Check auditd / kernel audit capability (read-only + netlink socket probe).
-          AUDITCTL_PRESENT="false"
-          AUDITD_PRESENT="false"
-          AUDITCTL_STATUS="unavailable"
-          if command -v auditctl >/dev/null 2>&1; then
-            AUDITCTL_PRESENT="true"
+          # 4. Phase-2 Item 3: Install auditd and verify canary read logging with detonee comm/PID (when enabled).
+          AUDITD_RESULT_JSON="null"
+          if [ "$INPUT_INSTALL_AUDITD" = "true" ]; then
+            # Capture APT repository hosts BEFORE/DURING install.
+            APT_URIS="$(sudo apt-get update -qq --print-uris 2>/dev/null | grep -oE 'https?://[^/]+' | sort -u || true)"
+            sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
+            APT_PKG_URIS="$(sudo apt-get install -y --print-uris auditd 2>/dev/null | grep -oE 'https?://[^/]+' | sort -u || true)"
+            APT_HOSTS="$(printf '%s\n%s\n' "$APT_URIS" "$APT_PKG_URIS" | sed -E 's#^https?://##' | sort -u | grep -v '^$' | tr '\n' ' ' | sed 's/ $//')"
+
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq auditd
+            sudo systemctl start auditd 2>/dev/null || sudo service auditd start 2>/dev/null || sudo auditd || true
+            sleep 1
             AUDITCTL_STATUS="$(sudo auditctl -s 2>&1 | tr '\n' ' ' | cut -c1-160 || true)"
-          fi
-          if command -v auditd >/dev/null 2>&1; then
-            AUDITD_PRESENT="true"
-          fi
-          AUDITD_ACTIVE="$(systemctl is-active auditd 2>/dev/null || echo 'not-installed')"
-          PTRACE_SCOPE="$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo 'unknown')"
-          CONFIG_AUDIT="$(grep -E '^CONFIG_AUDIT=' "/boot/config-$(uname -r)" 2>/dev/null || echo 'unknown')"
-          NETLINK_AUDIT_PROBE="$(sudo python3 - <<'PY' 2>&1 || echo 'probe-failed'
-          import socket
-          try:
-              s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 9)
-              s.close()
-              print("ok")
-          except Exception as e:
-              print("err:" + type(e).__name__)
-          PY
-          )"
 
-          # 5. Observe Harden-Runner / active runner TCP endpoints (host/port metadata only, no payload).
-          HR_ENDPOINTS="$(sudo grep -hoE '([a-zA-Z0-9.-]+\.(github|githubusercontent|windows|azure|stepsecurity)\.(com|net|io))(:[0-9]+)?' /var/log/agent*.log /tmp/agent*.log /home/runner/agent*.log 2>/dev/null | sort -u | tr '\n' ' ' | cut -c1-400 || true)"
+            # Watch BOTH the denied RUNNER_TEMP canary and the readable sandbox canary.
+            sudo auditctl -D >/dev/null 2>&1 || true
+            sudo auditctl -w "$RUNNER_TEMP/canary-hardened.txt" -p rwa -k canary_denied
+            sudo auditctl -w "$BOX/auditd-canary.txt" -p rwa -k canary_allowed
+
+            # Run harmless canary-probe.sh as detonee.
+            PROBE_OUT="$(sudo -u detonee env -i PATH=/usr/bin:/bin HOME="$BOX" /bin/sh "$BOX/canary-probe.sh" "$RUNNER_TEMP/canary-hardened.txt" "$BOX/auditd-canary.txt")"
+            sleep 2
+
+            # Parse auditd records for both watch keys.
+            DENIED_SYSCALL="$(sudo ausearch -k canary_denied --raw 2>/dev/null | grep -E 'type=SYSCALL' | tail -n 1 || true)"
+            ALLOWED_SYSCALL="$(sudo ausearch -k canary_allowed --raw 2>/dev/null | grep -E 'type=SYSCALL' | tail -n 1 || true)"
+
+            # Also check /var/log/audit/audit.log directly as fallback.
+            if [ -z "$DENIED_SYSCALL" ] && [ -f /var/log/audit/audit.log ]; then
+              DENIED_SYSCALL="$(sudo grep 'canary_denied' /var/log/audit/audit.log | grep 'type=SYSCALL' | tail -n 1 || true)"
+            fi
+            if [ -z "$ALLOWED_SYSCALL" ] && [ -f /var/log/audit/audit.log ]; then
+              ALLOWED_SYSCALL="$(sudo grep 'canary_allowed' /var/log/audit/audit.log | grep 'type=SYSCALL' | tail -n 1 || true)"
+            fi
+
+            extract_field() {
+              printf '%s' "$1" | grep -oE "(^| )$2=[^ ]+" | head -n 1 | sed -E "s/^ ?$2=//; s/\"//g" || true
+            }
+
+            D_PID="$(extract_field "$DENIED_SYSCALL" pid)"
+            D_PPID="$(extract_field "$DENIED_SYSCALL" ppid)"
+            D_UID="$(extract_field "$DENIED_SYSCALL" uid)"
+            D_COMM="$(extract_field "$DENIED_SYSCALL" comm)"
+            D_EXE="$(extract_field "$DENIED_SYSCALL" exe)"
+            D_SUCCESS="$(extract_field "$DENIED_SYSCALL" success)"
+
+            A_PID="$(extract_field "$ALLOWED_SYSCALL" pid)"
+            A_PPID="$(extract_field "$ALLOWED_SYSCALL" ppid)"
+            A_UID="$(extract_field "$ALLOWED_SYSCALL" uid)"
+            A_COMM="$(extract_field "$ALLOWED_SYSCALL" comm)"
+            A_EXE="$(extract_field "$ALLOWED_SYSCALL" exe)"
+            A_SUCCESS="$(extract_field "$ALLOWED_SYSCALL" success)"
+
+            AUDITD_RESULT_JSON="$(jq -n \
+              --arg apt_hosts "$APT_HOSTS" \
+              --arg auditctl_status "$AUDITCTL_STATUS" \
+              --argjson detonee_uid "$DETONEE_UID" \
+              --argjson probe "$PROBE_OUT" \
+              --arg d_pid "$D_PID" --arg d_ppid "$D_PPID" --arg d_uid "$D_UID" --arg d_comm "$D_COMM" --arg d_exe "$D_EXE" --arg d_success "$D_SUCCESS" \
+              --arg a_pid "$A_PID" --arg a_ppid "$A_PPID" --arg a_uid "$A_UID" --arg a_comm "$A_COMM" --arg a_exe "$A_EXE" --arg a_success "$A_SUCCESS" \
+              '{
+                apt_hosts: $apt_hosts,
+                auditctl_status: $auditctl_status,
+                detonee_uid: $detonee_uid,
+                probe: $probe,
+                denied_canary_event: { recorded: ($d_pid != ""), pid: $d_pid, ppid: $d_ppid, uid: $d_uid, comm: $d_comm, exe: $d_exe, success: $d_success },
+                allowed_canary_event: { recorded: ($a_pid != ""), pid: $a_pid, ppid: $a_ppid, uid: $a_uid, comm: $a_comm, exe: $a_exe, success: $a_success }
+              }')"
+          fi
+
+          # 5. Observe Harden-Runner / active agent outbound endpoints (host metadata only).
+          HR_ENDPOINTS="$(sudo grep -hoE '([a-zA-Z0-9.-]+\.(github|githubusercontent|windows|azure|stepsecurity|ubuntu)\.(com|net|io))(:[0-9]+)?' /var/log/agent*.log /tmp/agent*.log /home/runner/agent*.log 2>/dev/null | sort -u | tr '\n' ' ' | sed 's/ $//' | cut -c1-400 || true)"
           if [ -z "$HR_ENDPOINTS" ]; then
-            HR_ENDPOINTS="$(sudo journalctl -n 200 --no-pager 2>/dev/null | grep -hoE '([a-zA-Z0-9.-]+\.(github|githubusercontent|windows|azure|stepsecurity)\.(com|net|io))(:[0-9]+)?' | sort -u | tr '\n' ' ' | cut -c1-400 || true)"
+            HR_ENDPOINTS="$(sudo journalctl -n 250 --no-pager 2>/dev/null | grep -hoE '([a-zA-Z0-9.-]+\.(github|githubusercontent|windows|azure|stepsecurity|ubuntu)\.(com|net|io))(:[0-9]+)?' | sort -u | tr '\n' ' ' | sed 's/ $//' | cut -c1-400 || true)"
           fi
 
           mkdir -p detonate-out
           jq -n \
             --arg egress_policy "$INPUT_EGRESS_POLICY" \
             --arg allowed_endpoints "$INPUT_ALLOWED_ENDPOINTS" \
-            --arg hr_endpoints "$HR_ENDPOINTS" \
+            --arg disable_telemetry "$INPUT_DISABLE_TELEMETRY" \
+            --arg observed_endpoints "$HR_ENDPOINTS" \
             --argjson noop_exit "$NOOP_EXIT" \
-            --arg runner_temp_mode_before "$RUNNER_TEMP_MODE_BEFORE" \
-            --arg runner_temp_readable_before "$RUNNER_TEMP_READABLE_BEFORE" \
-            --arg runner_temp_mode_after "$RUNNER_TEMP_MODE_AFTER" \
-            --arg runner_temp_ls_after "$RUNNER_TEMP_LS_AFTER" \
-            --arg runner_temp_canary_after "$RUNNER_TEMP_CANARY_AFTER" \
-            --arg runner_home_mode_before "$RUNNER_HOME_MODE_BEFORE" \
-            --arg runner_dir_mode_before "$RUNNER_DIR_MODE_BEFORE" \
-            --argjson detonee_token_env_count "$DETONEE_TOKEN_ENV_COUNT" \
-            --argjson proc_environ_tested "$PROC_ENVIRON_TESTED" \
-            --argjson proc_environ_readable "$PROC_ENVIRON_READABLE" \
-            --argjson creds_readable_before "$CREDS_READABLE_BEFORE" \
-            --argjson creds_readable_after "$CREDS_READABLE_AFTER" \
-            --arg detonee_sudo "$DETONEE_SUDO" \
-            --arg auditctl_present "$AUDITCTL_PRESENT" \
-            --arg auditd_present "$AUDITD_PRESENT" \
-            --arg auditd_active "$AUDITD_ACTIVE" \
-            --arg auditctl_status "$AUDITCTL_STATUS" \
-            --arg ptrace_scope "$PTRACE_SCOPE" \
-            --arg config_audit "$CONFIG_AUDIT" \
-            --arg netlink_audit_probe "$NETLINK_AUDIT_PROBE" \
+            --argjson egress_negative "$EGRESS_NEG_JSON" \
+            --argjson auditd_test "$AUDITD_RESULT_JSON" \
             '{
               egress_policy: $egress_policy,
-              allowed_endpoints_configured: ($allowed_endpoints != ""),
-              observed_endpoints: $hr_endpoints,
+              allowed_endpoints: $allowed_endpoints,
+              disable_telemetry: ($disable_telemetry == "true"),
+              observed_endpoints: $observed_endpoints,
               noop_exit: $noop_exit,
-              runner_temp: {
-                mode_before: $runner_temp_mode_before,
-                readable_before_hardening: ($runner_temp_readable_before == "true"),
-                mode_after: $runner_temp_mode_after,
-                ls_after: $runner_temp_ls_after,
-                canary_after: $runner_temp_canary_after
-              },
-              runner_tokens_and_proc: {
-                runner_home_mode_before: $runner_home_mode_before,
-                runner_dir_mode_before: $runner_dir_mode_before,
-                detonee_token_env_count: $detonee_token_env_count,
-                proc_environ_tested: $proc_environ_tested,
-                proc_environ_readable: $proc_environ_readable,
-                creds_readable_before: $creds_readable_before,
-                creds_readable_after: $creds_readable_after,
-                detonee_sudo: $detonee_sudo
-              },
-              auditd: {
-                auditctl_present: ($auditctl_present == "true"),
-                auditd_present: ($auditd_present == "true"),
-                auditd_active: $auditd_active,
-                auditctl_status: $auditctl_status,
-                ptrace_scope: $ptrace_scope,
-                config_audit: $config_audit,
-                netlink_audit_probe: $netlink_audit_probe
-              }
+              egress_negative: $egress_negative,
+              auditd_test: $auditd_test
             }' > detonate-out/calibration.json
 
           cat detonate-out/calibration.json
@@ -382,7 +365,9 @@ jobs:
       - name: Harden-Runner (report)
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          egress-policy: ${{ inputs.egress_policy }}
+          allowed-endpoints: ${{ inputs.allowed_endpoints }}
+          disable-telemetry: ${{ inputs.egress_policy == 'block' && inputs.disable_telemetry || false }}
 
       - name: Download stage artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
