@@ -288,14 +288,16 @@ jobs:
           AUDITD_ACTIVE="$(systemctl is-active auditd 2>/dev/null || echo 'not-installed')"
           PTRACE_SCOPE="$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo 'unknown')"
           CONFIG_AUDIT="$(grep -E '^CONFIG_AUDIT=' "/boot/config-$(uname -r)" 2>/dev/null || echo 'unknown')"
-          NETLINK_AUDIT_PROBE="$(sudo python3 -c 'import socket
-try:
-    s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 9)
-    s.close()
-    print("ok")
-except Exception as e:
-    print("err:" + type(e).__name__)
-' 2>&1 || echo 'probe-failed')"
+          NETLINK_AUDIT_PROBE="$(sudo python3 - <<'PY' 2>&1 || echo 'probe-failed'
+          import socket
+          try:
+              s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 9)
+              s.close()
+              print("ok")
+          except Exception as e:
+              print("err:" + type(e).__name__)
+          PY
+          )"
 
           mkdir -p detonate-out
           jq -n \
