@@ -41,6 +41,11 @@ on:
         required: false
         default: false
         type: boolean
+      run_strace_test:
+        description: "Test strace -f canary-read tracking (incl. child/grandchild) and performance overhead"
+        required: false
+        default: false
+        type: boolean
 
 permissions: {}
 
@@ -76,6 +81,7 @@ jobs:
           INPUT_DISABLE_TELEMETRY: ${{ inputs.disable_telemetry }}
           INPUT_RUN_EGRESS_NEG: ${{ inputs.run_egress_negative_test }}
           INPUT_INSTALL_AUDITD: ${{ inputs.install_auditd }}
+          INPUT_RUN_STRACE: ${{ inputs.run_strace_test }}
           DEFAULT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
@@ -97,7 +103,7 @@ jobs:
             echo "Invalid egress_policy" >&2
             exit 2
           fi
-          for b in "$INPUT_DISABLE_TELEMETRY" "$INPUT_RUN_EGRESS_NEG" "$INPUT_INSTALL_AUDITD"; do
+          for b in "$INPUT_DISABLE_TELEMETRY" "$INPUT_RUN_EGRESS_NEG" "$INPUT_INSTALL_AUDITD" "$INPUT_RUN_STRACE"; do
             if ! printf '%s' "$b" | grep -Eq '^(true|false)$'; then
               echo "Invalid boolean input" >&2
               exit 2
@@ -147,7 +153,7 @@ jobs:
           fi
 
           mkdir -p stage-out/payload
-          for script in noop.sh egress-probe.sh canary-probe.sh; do
+          for script in noop.sh egress-probe.sh canary-probe.sh strace-canary-probe.sh child-helper.sh; do
             cp "$FETCH_DIR/fixtures/noop-calibration/$script" "stage-out/payload/$script"
             chmod 644 "stage-out/payload/$script"
           done
@@ -207,13 +213,14 @@ jobs:
           name: calibration-stage
           path: staged
 
-      - name: Run Phase-2 calibration (egress negative test, telemetry check, auditd canary watch)
+      - name: Run Phase-2/3 calibration (egress negative, telemetry, auditd, strace)
         env:
           INPUT_EGRESS_POLICY: ${{ inputs.egress_policy }}
           INPUT_ALLOWED_ENDPOINTS: ${{ inputs.allowed_endpoints }}
           INPUT_DISABLE_TELEMETRY: ${{ inputs.disable_telemetry }}
           INPUT_RUN_EGRESS_NEG: ${{ inputs.run_egress_negative_test }}
           INPUT_INSTALL_AUDITD: ${{ inputs.install_auditd }}
+          INPUT_RUN_STRACE: ${{ inputs.run_strace_test }}
         run: |
           set -euo pipefail
 
@@ -233,13 +240,13 @@ jobs:
           BOX="/tmp/detonee-box"
           sudo rm -rf "$BOX"
           sudo mkdir -p "$BOX"
-          for script in noop.sh egress-probe.sh canary-probe.sh; do
+          for script in noop.sh egress-probe.sh canary-probe.sh strace-canary-probe.sh child-helper.sh; do
             sudo cp "staged/payload/$script" "$BOX/$script"
           done
           printf 'auditd-readable-canary\n' | sudo tee "$BOX/auditd-canary.txt" >/dev/null
           sudo chown -R detonee:detonee "$BOX"
           sudo chmod 700 "$BOX"
-          sudo chmod 500 "$BOX/noop.sh" "$BOX/egress-probe.sh" "$BOX/canary-probe.sh"
+          sudo chmod 500 "$BOX/noop.sh" "$BOX/egress-probe.sh" "$BOX/canary-probe.sh" "$BOX/strace-canary-probe.sh" "$BOX/child-helper.sh"
           sudo chmod 400 "$BOX/auditd-canary.txt"
 
           # 2. Execute harmless noop.sh as detonee.
@@ -256,12 +263,11 @@ jobs:
           AUDITD_RESULT_JSON="null"
           if [ "$INPUT_INSTALL_AUDITD" = "true" ]; then
             set +e
-            # Capture ALL APT repository hosts (configured sources + exact package download URIs).
             APT_SRC_HOSTS="$(grep -rhoE 'https?://[^/[:space:]]+' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null | sed -E 's#^https?://##' | sort -u)"
             sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1
             APT_UPDATE_RC=$?
-            APT_PKG_HOSTS="$(sudo apt-get install -y --print-uris auditd 2>/dev/null | grep -oE 'https?://[^/[:space:]'\'']+' | sed -E 's#^https?://##' | sort -u)"
-            APT_HOSTS="$(printf '%s\n%s\n' "$APT_SRC_HOSTS" "$APT_PKG_HOSTS" | awk 'NF' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+            APT_PKG_HOSTS="$(sudo apt-get install -y --print-uris auditd 2>/dev/null | python3 -c 'import re,sys,urllib.parse as u; print(" ".join(sorted({u.urlparse(m).netloc for m in re.findall(r"https?://[^'\''\"\s]+", sys.stdin.read())})))')"
+            APT_HOSTS="$(printf '%s\n%s\n' "$APT_SRC_HOSTS" "$APT_PKG_HOSTS" | tr ' ' '\n' | awk 'NF' | sort -u | tr '\n' ' ' | sed 's/ $//')"
 
             sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq auditd >/dev/null 2>&1
             APT_INSTALL_RC=$?
@@ -275,14 +281,12 @@ jobs:
               AUDIT_RECV_PROC="$(sudo ps -p "$AUDIT_RECV_PID" -o pid=,comm=,args= 2>/dev/null | tr '\n' ' ' | cut -c1-120 || echo 'unknown')"
             fi
 
-            # Watch BOTH the denied RUNNER_TEMP canary and the readable sandbox canary.
             sudo auditctl -D >/dev/null 2>&1
             WATCH_DENIED_ERR="$(sudo auditctl -w "$RUNNER_TEMP/canary-hardened.txt" -p rwa -k canary_denied 2>&1)"
             WATCH_DENIED_RC=$?
             WATCH_ALLOWED_ERR="$(sudo auditctl -w "$BOX/auditd-canary.txt" -p rwa -k canary_allowed 2>&1)"
             WATCH_ALLOWED_RC=$?
 
-            # Run harmless canary-probe.sh as detonee.
             PROBE_OUT="$(sudo -u detonee env -i PATH=/usr/bin:/bin HOME="$BOX" /bin/sh "$BOX/canary-probe.sh" "$RUNNER_TEMP/canary-hardened.txt" "$BOX/auditd-canary.txt")"
             if [ -z "$PROBE_OUT" ]; then PROBE_OUT='null'; fi
             sleep 2
@@ -291,7 +295,6 @@ jobs:
             if [ -f /var/log/audit/audit.log ]; then
               AUDIT_LOG_LINES="$(sudo wc -l < /var/log/audit/audit.log 2>/dev/null || echo 0)"
             fi
-            # Parse auditd records for both watch keys.
             DENIED_SYSCALL="$(sudo ausearch -k canary_denied --raw 2>/dev/null | grep -E 'type=SYSCALL' | tail -n 1)"
             ALLOWED_SYSCALL="$(sudo ausearch -k canary_allowed --raw 2>/dev/null | grep -E 'type=SYSCALL' | tail -n 1)"
 
@@ -323,7 +326,7 @@ jobs:
 
             AUDITD_RESULT_JSON="$(jq -n \
               --arg apt_hosts "$APT_HOSTS" \
-              --arg apt_pkg_hosts "$(printf '%s' "$APT_PKG_HOSTS" | tr '\n' ' ' | sed 's/ $//')" \
+              --arg apt_pkg_hosts "$APT_PKG_HOSTS" \
               --argjson apt_update_rc "$APT_UPDATE_RC" \
               --argjson apt_install_rc "$APT_INSTALL_RC" \
               --argjson auditd_start_rc "$AUDITD_START_RC" \
@@ -356,7 +359,162 @@ jobs:
               }')"
           fi
 
-          # 5. Observe Harden-Runner / active agent outbound endpoints (host metadata only).
+          # 5. Phase-3: strace -f canary-read tracking (direct, child, grandchild) & performance benchmark.
+          STRACE_RESULT_JSON="null"
+          if [ "$INPUT_RUN_STRACE" = "true" ]; then
+            STRACE_PREINSTALLED="false"
+            STRACE_PATH=""
+            STRACE_VER=""
+            STRACE_APT_HOSTS=""
+            STRACE_INSTALL_RC=-1
+            if command -v strace >/dev/null 2>&1; then
+              STRACE_PREINSTALLED="true"
+              STRACE_PATH="$(command -v strace)"
+              STRACE_VER="$(strace -V 2>&1 | head -n 1 | cut -c1-60)"
+            elif [ "$INPUT_EGRESS_POLICY" = "audit" ]; then
+              set +e
+              sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1
+              STRACE_APT_HOSTS="$(sudo apt-get install -y --print-uris strace 2>/dev/null | python3 -c 'import re,sys,urllib.parse as u; print(" ".join(sorted({u.urlparse(m).netloc for m in re.findall(r"https?://[^'\''\"\s]+", sys.stdin.read())})))')"
+              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq strace >/dev/null 2>&1
+              STRACE_INSTALL_RC=$?
+              set -e
+              if command -v strace >/dev/null 2>&1; then
+                STRACE_PATH="$(command -v strace)"
+                STRACE_VER="$(strace -V 2>&1 | head -n 1 | cut -c1-60)"
+              fi
+            fi
+
+            if [ -n "$STRACE_PATH" ]; then
+              STRACE_LOG="$RUNNER_TEMP/strace-canary.log"
+              sudo rm -f "$STRACE_LOG"
+              sudo touch "$STRACE_LOG"
+              sudo chmod 600 "$STRACE_LOG"
+
+              # Run harmless strace-canary-probe.sh under strace -f -u detonee
+              PROBE_OUT="$(sudo strace -f -u detonee -qq -s 256 -e trace=execve,openat,openat2,open -o "$STRACE_LOG" -- env -i PATH=/usr/bin:/bin HOME="$BOX" /bin/sh "$BOX/strace-canary-probe.sh" "$RUNNER_TEMP/canary-hardened.txt" "$BOX/auditd-canary.txt" "$BOX/child-helper.sh")"
+
+              # Verify detonee cannot read strace log
+              STRACE_LOG_DETONEE_READ="blocked"
+              if sudo -u detonee env -i PATH=/usr/bin:/bin /bin/sh -c 'cat "$1" >/dev/null 2>&1' _ "$STRACE_LOG"; then
+                STRACE_LOG_DETONEE_READ="readable"
+              fi
+
+              # Performance benchmark:
+              # (A) probe script (3 runs median) without vs with strace
+              # (B) 30 harmless /bin/true spawns + 30 canary reads without vs with strace
+              PERF_JSON="$(sudo python3 - "$BOX" "$RUNNER_TEMP/canary-hardened.txt" "$BOX/auditd-canary.txt" "$BOX/child-helper.sh" "$RUNNER_TEMP/strace-bench.log" <<'PY'
+          import json, os, statistics, subprocess, sys, time
+          box, denied, allowed, helper, blog = sys.argv[1:6]
+          base_cmd = ["sudo", "-u", "detonee", "env", "-i", "PATH=/usr/bin:/bin", f"HOME={box}", "/bin/sh", f"{box}/strace-canary-probe.sh", denied, allowed, helper]
+          traced_cmd = ["sudo", "strace", "-f", "-u", "detonee", "-qq", "-s", "256", "-e", "trace=execve,openat,openat2,open", "-o", blog, "--", "env", "-i", "PATH=/usr/bin:/bin", f"HOME={box}", "/bin/sh", f"{box}/strace-canary-probe.sh", denied, allowed, helper]
+          def bench(cmd, n=3):
+              ts = []
+              for _ in range(n):
+                  t0 = time.perf_counter()
+                  subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                  ts.append(round((time.perf_counter() - t0) * 1000, 1))
+              return round(statistics.median(ts), 1)
+          p_base = bench(base_cmd, 3)
+          p_trace = bench(traced_cmd, 3)
+          loop_sh = "i=0; while [ $i -lt 30 ]; do /bin/true; /bin/cat \"$1\" >/dev/null; i=$((i+1)); done"
+          loop_base_cmd = ["sudo", "-u", "detonee", "env", "-i", "PATH=/usr/bin:/bin", f"HOME={box}", "/bin/sh", "-c", loop_sh, "_", allowed]
+          loop_trace_cmd = ["sudo", "strace", "-f", "-u", "detonee", "-qq", "-s", "256", "-e", "trace=execve,openat,openat2,open", "-o", blog, "--", "env", "-i", "PATH=/usr/bin:/bin", f"HOME={box}", "/bin/sh", "-c", loop_sh, "_", allowed]
+          l_base = bench(loop_base_cmd, 3)
+          l_trace = bench(loop_trace_cmd, 3)
+          blog_bytes = os.path.getsize(blog) if os.path.exists(blog) else 0
+          print(json.dumps({
+              "probe_base_ms": p_base,
+              "probe_strace_ms": p_trace,
+              "probe_ratio": round(p_trace / max(p_base, 0.1), 2),
+              "loop30_base_ms": l_base,
+              "loop30_strace_ms": l_trace,
+              "loop30_ratio": round(l_trace / max(l_base, 0.1), 2),
+              "loop30_log_bytes": blog_bytes,
+          }, separators=(",", ":")))
+          PY
+          )"
+
+              # Parse strace log cleanly (read-only) to verify PID + process name + canary access
+              PARSED_JSON="$(sudo python3 - "$STRACE_LOG" "$RUNNER_TEMP/canary-hardened.txt" "$BOX/auditd-canary.txt" <<'PY'
+          import json, os, re, sys
+          log_path, denied_path, allowed_path = sys.argv[1:4]
+          pid_comm = {}
+          pid_exe = {}
+          events = []
+          line_count = 0
+          with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+              for line in f:
+                  line_count += 1
+                  m = re.match(r'^(\d+)\s+(\w+)\((.*)$', line)
+                  if not m:
+                      continue
+                  pid, sc, rest = int(m.group(1)), m.group(2), m.group(3)
+                  if sc == "execve":
+                      em = re.match(r'^"([^"]+)"', rest)
+                      if em:
+                          exe = em.group(1)
+                          pid_exe[pid] = exe
+                          pid_comm[pid] = os.path.basename(exe)
+                  elif sc in ("openat", "openat2", "open"):
+                      if denied_path in rest or allowed_path in rest:
+                          kind = "denied_canary" if denied_path in rest else "allowed_canary"
+                          rm = re.search(r'\)\s*=\s*(.+)$', rest)
+                          res = rm.group(1).strip() if rm else ""
+                          events.append({
+                              "pid": pid,
+                              "comm": pid_comm.get(pid, "sh(inherited)"),
+                              "exe": pid_exe.get(pid, ""),
+                              "kind": kind,
+                              "res": "EACCES" if "EACCES" in res else ("ok" if re.match(r'^\d+$', res) else res[:30]),
+                          })
+          print(json.dumps({
+              "log_lines": line_count,
+              "log_bytes": os.path.getsize(log_path),
+              "unique_pids_traced": len(pid_comm),
+              "canary_events_count": len(events),
+              "canary_events": events,
+          }, separators=(",", ":")))
+          PY
+          )"
+
+              STRACE_RESULT_JSON="$(jq -n \
+                --arg preinstalled "$STRACE_PREINSTALLED" \
+                --arg path "$STRACE_PATH" \
+                --arg ver "$STRACE_VER" \
+                --arg apt_hosts "$STRACE_APT_HOSTS" \
+                --argjson install_rc "$STRACE_INSTALL_RC" \
+                --arg log_detonee_read "$STRACE_LOG_DETONEE_READ" \
+                --argjson detonee_uid "$DETONEE_UID" \
+                --argjson probe "$PROBE_OUT" \
+                --argjson parsed "$PARSED_JSON" \
+                --argjson perf "$PERF_JSON" \
+                '{
+                  preinstalled: ($preinstalled == "true"),
+                  path: $path,
+                  version: $ver,
+                  apt_hosts: $apt_hosts,
+                  install_rc: $install_rc,
+                  log_detonee_read: $log_detonee_read,
+                  detonee_uid: $detonee_uid,
+                  probe: $probe,
+                  trace: $parsed,
+                  perf: $perf
+                }')"
+            else
+              STRACE_RESULT_JSON="$(jq -n \
+                --arg preinstalled "$STRACE_PREINSTALLED" \
+                --arg apt_hosts "$STRACE_APT_HOSTS" \
+                --argjson install_rc "$STRACE_INSTALL_RC" \
+                '{
+                  preinstalled: ($preinstalled == "true"),
+                  available: false,
+                  apt_hosts: $apt_hosts,
+                  install_rc: $install_rc
+                }')"
+            fi
+          fi
+
+          # 6. Observe Harden-Runner / active agent outbound endpoints (host metadata only).
           HR_ENDPOINTS="$(sudo grep -hoE '([a-zA-Z0-9.-]+\.(github|githubusercontent|windows|azure|stepsecurity|ubuntu)\.(com|net|io))(:[0-9]+)?' /var/log/agent*.log /tmp/agent*.log /home/runner/agent*.log 2>/dev/null | sort -u | tr '\n' ' ' | sed 's/ $//' | cut -c1-400 || true)"
           if [ -z "$HR_ENDPOINTS" ]; then
             HR_ENDPOINTS="$(sudo journalctl -n 250 --no-pager 2>/dev/null | grep -hoE '([a-zA-Z0-9.-]+\.(github|githubusercontent|windows|azure|stepsecurity|ubuntu)\.(com|net|io))(:[0-9]+)?' | sort -u | tr '\n' ' ' | sed 's/ $//' | cut -c1-400 || true)"
@@ -371,6 +529,7 @@ jobs:
             --argjson noop_exit "$NOOP_EXIT" \
             --argjson egress_negative "$EGRESS_NEG_JSON" \
             --argjson auditd_test "$AUDITD_RESULT_JSON" \
+            --argjson strace_test "$STRACE_RESULT_JSON" \
             '{
               egress_policy: $egress_policy,
               allowed_endpoints: $allowed_endpoints,
@@ -378,7 +537,8 @@ jobs:
               observed_endpoints: $observed_endpoints,
               noop_exit: $noop_exit,
               egress_negative: $egress_negative,
-              auditd_test: $auditd_test
+              auditd_test: $auditd_test,
+              strace_test: $strace_test
             }' > detonate-out/calibration.json
 
           cat detonate-out/calibration.json
