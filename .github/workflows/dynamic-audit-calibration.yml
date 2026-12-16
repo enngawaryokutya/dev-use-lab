@@ -255,37 +255,44 @@ jobs:
           # 4. Phase-2 Item 3: Install auditd and verify canary read logging with detonee comm/PID (when enabled).
           AUDITD_RESULT_JSON="null"
           if [ "$INPUT_INSTALL_AUDITD" = "true" ]; then
+            set +e
             # Capture APT repository hosts BEFORE/DURING install.
-            APT_URIS="$(sudo apt-get update -qq --print-uris 2>/dev/null | grep -oE 'https?://[^/]+' | sort -u || true)"
-            sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
-            APT_PKG_URIS="$(sudo apt-get install -y --print-uris auditd 2>/dev/null | grep -oE 'https?://[^/]+' | sort -u || true)"
-            APT_HOSTS="$(printf '%s\n%s\n' "$APT_URIS" "$APT_PKG_URIS" | sed -E 's#^https?://##' | sort -u | grep -v '^$' | tr '\n' ' ' | sed 's/ $//')"
+            APT_URIS="$(sudo apt-get update --print-uris 2>/dev/null | grep -oE 'https?://[^/]+' | sort -u)"
+            sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1
+            APT_UPDATE_RC=$?
+            APT_PKG_URIS="$(sudo apt-get install -y --print-uris auditd 2>/dev/null | grep -oE 'https?://[^/]+' | sort -u)"
+            APT_HOSTS="$(printf '%s\n%s\n' "$APT_URIS" "$APT_PKG_URIS" | sed -E 's#^https?://##' | sort -u | awk 'NF' | tr '\n' ' ' | sed 's/ $//')"
 
-            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq auditd
-            sudo systemctl start auditd 2>/dev/null || sudo service auditd start 2>/dev/null || sudo auditd || true
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq auditd >/dev/null 2>&1
+            APT_INSTALL_RC=$?
+            sudo systemctl start auditd >/dev/null 2>&1 || sudo service auditd start >/dev/null 2>&1 || sudo auditd >/dev/null 2>&1
+            AUDITD_START_RC=$?
             sleep 1
-            AUDITCTL_STATUS="$(sudo auditctl -s 2>&1 | tr '\n' ' ' | cut -c1-160 || true)"
+            AUDITCTL_STATUS="$(sudo auditctl -s 2>&1 | tr '\n' ' ' | cut -c1-160)"
 
             # Watch BOTH the denied RUNNER_TEMP canary and the readable sandbox canary.
-            sudo auditctl -D >/dev/null 2>&1 || true
-            sudo auditctl -w "$RUNNER_TEMP/canary-hardened.txt" -p rwa -k canary_denied
-            sudo auditctl -w "$BOX/auditd-canary.txt" -p rwa -k canary_allowed
+            sudo auditctl -D >/dev/null 2>&1
+            WATCH_DENIED_ERR="$(sudo auditctl -w "$RUNNER_TEMP/canary-hardened.txt" -p rwa -k canary_denied 2>&1)"
+            WATCH_DENIED_RC=$?
+            WATCH_ALLOWED_ERR="$(sudo auditctl -w "$BOX/auditd-canary.txt" -p rwa -k canary_allowed 2>&1)"
+            WATCH_ALLOWED_RC=$?
 
             # Run harmless canary-probe.sh as detonee.
             PROBE_OUT="$(sudo -u detonee env -i PATH=/usr/bin:/bin HOME="$BOX" /bin/sh "$BOX/canary-probe.sh" "$RUNNER_TEMP/canary-hardened.txt" "$BOX/auditd-canary.txt")"
+            if [ -z "$PROBE_OUT" ]; then PROBE_OUT='null'; fi
             sleep 2
 
             # Parse auditd records for both watch keys.
-            DENIED_SYSCALL="$(sudo ausearch -k canary_denied --raw 2>/dev/null | grep -E 'type=SYSCALL' | tail -n 1 || true)"
-            ALLOWED_SYSCALL="$(sudo ausearch -k canary_allowed --raw 2>/dev/null | grep -E 'type=SYSCALL' | tail -n 1 || true)"
+            DENIED_SYSCALL="$(sudo ausearch -k canary_denied --raw 2>/dev/null | grep -E 'type=SYSCALL' | tail -n 1)"
+            ALLOWED_SYSCALL="$(sudo ausearch -k canary_allowed --raw 2>/dev/null | grep -E 'type=SYSCALL' | tail -n 1)"
 
-            # Also check /var/log/audit/audit.log directly as fallback.
             if [ -z "$DENIED_SYSCALL" ] && [ -f /var/log/audit/audit.log ]; then
-              DENIED_SYSCALL="$(sudo grep 'canary_denied' /var/log/audit/audit.log | grep 'type=SYSCALL' | tail -n 1 || true)"
+              DENIED_SYSCALL="$(sudo grep 'canary_denied' /var/log/audit/audit.log | grep 'type=SYSCALL' | tail -n 1)"
             fi
             if [ -z "$ALLOWED_SYSCALL" ] && [ -f /var/log/audit/audit.log ]; then
-              ALLOWED_SYSCALL="$(sudo grep 'canary_allowed' /var/log/audit/audit.log | grep 'type=SYSCALL' | tail -n 1 || true)"
+              ALLOWED_SYSCALL="$(sudo grep 'canary_allowed' /var/log/audit/audit.log | grep 'type=SYSCALL' | tail -n 1)"
             fi
+            set -e
 
             extract_field() {
               printf '%s' "$1" | grep -oE "(^| )$2=[^ ]+" | head -n 1 | sed -E "s/^ ?$2=//; s/\"//g" || true
@@ -307,6 +314,13 @@ jobs:
 
             AUDITD_RESULT_JSON="$(jq -n \
               --arg apt_hosts "$APT_HOSTS" \
+              --argjson apt_update_rc "$APT_UPDATE_RC" \
+              --argjson apt_install_rc "$APT_INSTALL_RC" \
+              --argjson auditd_start_rc "$AUDITD_START_RC" \
+              --argjson watch_denied_rc "$WATCH_DENIED_RC" \
+              --arg watch_denied_err "$WATCH_DENIED_ERR" \
+              --argjson watch_allowed_rc "$WATCH_ALLOWED_RC" \
+              --arg watch_allowed_err "$WATCH_ALLOWED_ERR" \
               --arg auditctl_status "$AUDITCTL_STATUS" \
               --argjson detonee_uid "$DETONEE_UID" \
               --argjson probe "$PROBE_OUT" \
@@ -314,6 +328,13 @@ jobs:
               --arg a_pid "$A_PID" --arg a_ppid "$A_PPID" --arg a_uid "$A_UID" --arg a_comm "$A_COMM" --arg a_exe "$A_EXE" --arg a_success "$A_SUCCESS" \
               '{
                 apt_hosts: $apt_hosts,
+                apt_update_rc: $apt_update_rc,
+                apt_install_rc: $apt_install_rc,
+                auditd_start_rc: $auditd_start_rc,
+                watch_denied_rc: $watch_denied_rc,
+                watch_denied_err: $watch_denied_err,
+                watch_allowed_rc: $watch_allowed_rc,
+                watch_allowed_err: $watch_allowed_err,
                 auditctl_status: $auditctl_status,
                 detonee_uid: $detonee_uid,
                 probe: $probe,
