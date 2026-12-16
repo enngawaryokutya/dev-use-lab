@@ -1,0 +1,13 @@
+{
+  "name": "repo-audit",
+  "version": "0.1.0",
+  "description": "外部リポジトリ（スキル・フック・MCP・プラグイン・ハーネス）を導入前に静的監査する CLI",
+  "type": "module",
+  "bin": { "repo-audit": "bin/repo-audit.mjs" },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "audit": "node bin/repo-audit.mjs"
+  },
+  "engines": { "node": ">=18" },
+  "license": "MIT"
+}
