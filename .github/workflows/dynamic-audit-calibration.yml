@@ -299,10 +299,17 @@ jobs:
           PY
           )"
 
+          # 5. Observe Harden-Runner / active runner TCP endpoints (host/port metadata only, no payload).
+          HR_ENDPOINTS="$(sudo grep -hoE '([a-zA-Z0-9.-]+\.(github|githubusercontent|windows|azure|stepsecurity)\.(com|net|io))(:[0-9]+)?' /var/log/agent*.log /tmp/agent*.log /home/runner/agent*.log 2>/dev/null | sort -u | tr '\n' ' ' | cut -c1-400 || true)"
+          if [ -z "$HR_ENDPOINTS" ]; then
+            HR_ENDPOINTS="$(sudo journalctl -n 200 --no-pager 2>/dev/null | grep -hoE '([a-zA-Z0-9.-]+\.(github|githubusercontent|windows|azure|stepsecurity)\.(com|net|io))(:[0-9]+)?' | sort -u | tr '\n' ' ' | cut -c1-400 || true)"
+          fi
+
           mkdir -p detonate-out
           jq -n \
             --arg egress_policy "$INPUT_EGRESS_POLICY" \
             --arg allowed_endpoints "$INPUT_ALLOWED_ENDPOINTS" \
+            --arg hr_endpoints "$HR_ENDPOINTS" \
             --argjson noop_exit "$NOOP_EXIT" \
             --arg runner_temp_mode_before "$RUNNER_TEMP_MODE_BEFORE" \
             --arg runner_temp_readable_before "$RUNNER_TEMP_READABLE_BEFORE" \
@@ -327,6 +334,7 @@ jobs:
             '{
               egress_policy: $egress_policy,
               allowed_endpoints_configured: ($allowed_endpoints != ""),
+              observed_endpoints: $hr_endpoints,
               noop_exit: $noop_exit,
               runner_temp: {
                 mode_before: $runner_temp_mode_before,
@@ -396,6 +404,15 @@ jobs:
           DETONATE_RESULT: ${{ needs.detonate.result }}
         run: |
           set -euo pipefail
+          echo "::notice title=job-results::stage=${STAGE_RESULT},detonate=${DETONATE_RESULT}"
+          if [ -f report-in/stage/stage-result.json ]; then
+            STAGE_COMPACT="$(jq -c '.' report-in/stage/stage-result.json)"
+            echo "::notice title=stage-result::${STAGE_COMPACT}"
+          fi
+          if [ -f report-in/detonate/calibration.json ]; then
+            DET_COMPACT="$(jq -c '.' report-in/detonate/calibration.json)"
+            echo "::notice title=detonate-calibration::${DET_COMPACT}"
+          fi
           {
             echo "## Dynamic Audit Calibration Summary"
             echo ""
