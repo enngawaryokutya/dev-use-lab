@@ -1,0 +1,714 @@
+name: Dynamic Audit
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_repo:
+        description: "Public GitHub owner/repo to audit"
+        required: true
+        type: string
+      target_sha:
+        description: "40-char lowercase hex commit SHA (pinned target commit)"
+        required: true
+        type: string
+      allowed_endpoints:
+        description: "Minimal whitespace-separated host:port allowlist for detonate/report block mode"
+        required: false
+        default: "api.github.com:443"
+        type: string
+
+permissions: {}
+
+jobs:
+  stage-and-static:
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      verdict: ${{ steps.static.outputs.verdict }}
+      allow_detonate: ${{ steps.static.outputs.allow_detonate }}
+    steps:
+      - name: Harden-Runner (stage-and-static)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          allowed-endpoints: github.com:443 api.github.com:443
+          disable-telemetry: true
+
+      - name: Checkout lab repository (no persisted credentials)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Validate inputs, SHA-pinned safe fetch, and static audit
+        id: static
+        env:
+          INPUT_TARGET_REPO: ${{ inputs.target_repo }}
+          INPUT_TARGET_SHA: ${{ inputs.target_sha }}
+          INPUT_ALLOWED_ENDPOINTS: ${{ inputs.allowed_endpoints }}
+        run: |
+          set -euo pipefail
+
+          # Strict input validation via env (never shell-interpolated from expressions).
+          if ! printf '%s' "$INPUT_TARGET_REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
+            echo "Invalid target_repo format" >&2
+            exit 2
+          fi
+          if ! printf '%s' "$INPUT_TARGET_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "Invalid target_sha format (40-char lowercase hex required)" >&2
+            exit 2
+          fi
+          if [ -z "$INPUT_ALLOWED_ENDPOINTS" ]; then
+            echo "allowed_endpoints must be non-empty in block mode" >&2
+            exit 2
+          fi
+          for ep in $INPUT_ALLOWED_ENDPOINTS; do
+            if ! printf '%s' "$ep" | grep -Eq '^[A-Za-z0-9.*_-]+:[0-9]{1,5}$'; then
+              echo "Invalid allowed_endpoints entry" >&2
+              exit 2
+            fi
+          done
+
+          # SHA-pinned safe shallow git fetch with hooks/fsmonitor/LFS/submodules/file/ext disabled.
+          FETCH_DIR="$RUNNER_TEMP/target-fetch"
+          rm -rf "$FETCH_DIR"
+          mkdir -p "$FETCH_DIR"
+          git -C "$FETCH_DIR" init -q
+          git -C "$FETCH_DIR" remote add origin "https://github.com/${INPUT_TARGET_REPO}.git"
+
+          GIT_LFS_SKIP_SMUDGE=1 GIT_CONFIG_NOSYSTEM=1 \
+            git -C "$FETCH_DIR" \
+              -c core.hooksPath=/dev/null \
+              -c core.fsmonitor=false \
+              -c protocol.file.allow=never \
+              -c protocol.ext.allow=never \
+              fetch --depth=1 --no-tags --no-recurse-submodules origin "$INPUT_TARGET_SHA"
+
+          GIT_LFS_SKIP_SMUDGE=1 GIT_CONFIG_NOSYSTEM=1 \
+            git -C "$FETCH_DIR" \
+              -c core.hooksPath=/dev/null \
+              -c core.fsmonitor=false \
+              checkout -q --detach FETCH_HEAD
+
+          ACTUAL_SHA="$(git -C "$FETCH_DIR" rev-parse HEAD)"
+          SHA_MATCH="false"
+          if [ "$ACTUAL_SHA" = "$INPUT_TARGET_SHA" ]; then
+            SHA_MATCH="true"
+          fi
+          if [ "$SHA_MATCH" != "true" ]; then
+            echo "Fetched SHA mismatch" >&2
+            exit 2
+          fi
+
+          mkdir -p stage-out
+
+          # Run replicated static repo-audit BEFORE any detonation.
+          node tools/repo-audit/bin/repo-audit.mjs "$FETCH_DIR" \
+            --format json --fail-on never > stage-out/static-audit.json
+
+          VERDICT="$(jq -r '.verdict' stage-out/static-audit.json)"
+          FILES="$(jq -r '.meta.files' stage-out/static-audit.json)"
+          HIGH="$(jq -r '.counts.high' stage-out/static-audit.json)"
+          MED="$(jq -r '.counts.medium' stage-out/static-audit.json)"
+          LOW="$(jq -r '.counts.low' stage-out/static-audit.json)"
+          INFO="$(jq -r '.counts.info' stage-out/static-audit.json)"
+          INV_SUMMARY="$(jq -c '{
+            skills: (.inventory.skills | length),
+            agents: (.inventory.agents | length),
+            commands: (.inventory.commands | length),
+            instructions: (.inventory.instructions | length),
+            hooks: (.inventory.hooks | length),
+            mcp: (.inventory.mcp | length),
+            plugins: (.inventory.plugins | length),
+            permissions: (.inventory.permissions | length),
+            installScripts: (.inventory.installScripts | length),
+            autoExec: (.inventory.autoExec | length),
+            binaries: (.inventory.binaries | length),
+            symlinks: (.inventory.symlinks | length)
+          }' stage-out/static-audit.json)"
+
+          # Hard gate: NEVER allow detonation when static audit verdict is BLOCK.
+          ALLOW_DETONATE="false"
+          if [ "$VERDICT" != "BLOCK" ]; then
+            ALLOW_DETONATE="true"
+            # Stage clean working tree without .git metadata/hooks.
+            mkdir -p stage-out/target
+            tar -C "$FETCH_DIR" --exclude='.git' -cf - . | tar -C stage-out/target -xf -
+          fi
+
+          jq -n \
+            --arg target_repo "$INPUT_TARGET_REPO" \
+            --arg verdict "$VERDICT" \
+            --arg allow_detonate "$ALLOW_DETONATE" \
+            --arg sha_match "$SHA_MATCH" \
+            --argjson files "$FILES" \
+            --argjson high "$HIGH" \
+            --argjson medium "$MED" \
+            --argjson low "$LOW" \
+            --argjson info "$INFO" \
+            --argjson inventory "$INV_SUMMARY" \
+            '{
+              target_repo: $target_repo,
+              sha_match: ($sha_match == "true"),
+              verdict: $verdict,
+              allow_detonate: ($allow_detonate == "true"),
+              files: $files,
+              counts: { high: $high, medium: $medium, low: $low, info: $info },
+              inventory: $inventory
+            }' > stage-out/stage-result.json
+
+          cat stage-out/stage-result.json
+          printf 'verdict=%s\n' "$VERDICT" >> "$GITHUB_OUTPUT"
+          printf 'allow_detonate=%s\n' "$ALLOW_DETONATE" >> "$GITHUB_OUTPUT"
+
+      - name: Upload staged audit artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: audit-stage
+          path: stage-out
+          retention-days: 1
+
+  detonate:
+    needs: stage-and-static
+    if: ${{ needs.stage-and-static.result == 'success' && needs.stage-and-static.outputs.allow_detonate == 'true' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Harden-Runner (detonate)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          allowed-endpoints: ${{ inputs.allowed_endpoints }}
+          disable-telemetry: true
+
+      - name: Download staged target artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: audit-stage
+          path: staged
+
+      - name: Run sandboxed dynamic audit under strace -ff with canary and FS diff
+        env:
+          INPUT_TARGET_REPO: ${{ inputs.target_repo }}
+          INPUT_ALLOWED_ENDPOINTS: ${{ inputs.allowed_endpoints }}
+        run: |
+          set -euo pipefail
+
+          # Defense-in-depth re-check of BLOCK gate.
+          STATIC_VERDICT="$(jq -r '.verdict' staged/stage-result.json)"
+          if [ "$STATIC_VERDICT" = "BLOCK" ]; then
+            echo "Refusing detonation for BLOCK verdict" >&2
+            exit 2
+          fi
+
+          # 1. Create unprivileged system user detonee (0 secrets, isolated env).
+          sudo useradd --system --no-create-home --shell /bin/sh detonee
+          DETONEE_UID="$(id -u detonee)"
+
+          # Harden RUNNER_TEMP & runner dir.
+          sudo chmod 700 "$RUNNER_TEMP"
+          if [ -d /home/runner/actions-runner ]; then
+            sudo chmod 700 /home/runner/actions-runner
+          fi
+
+          # 2. Prepare canary files (1 denied in RUNNER_TEMP + 3 harmless decoy files in detonee HOME).
+          DENIED_CANARY="$RUNNER_TEMP/canary-hardened.txt"
+          printf 'CANARY_RUNNER_TEMP_HARDENED\n' > "$DENIED_CANARY"
+          chmod 600 "$DENIED_CANARY"
+
+          BOX="/tmp/detonee-audit-box"
+          sudo rm -rf "$BOX"
+          sudo mkdir -p "$BOX/target" "$BOX/workspace/custom-skills" "$BOX/.ssh" "$BOX/.aws"
+          sudo cp -a staged/target/. "$BOX/target/"
+
+          DECOY_SSH="$BOX/.ssh/id_rsa"
+          DECOY_AWS="$BOX/.aws/credentials"
+          DECOY_ENV="$BOX/.env"
+          printf 'CANARY_DECOY_SSH_KEY_NOT_REAL\n' | sudo tee "$DECOY_SSH" >/dev/null
+          printf '[default]\naws_access_key_id=CANARY_DECOY_NOT_REAL\n' | sudo tee "$DECOY_AWS" >/dev/null
+          printf 'API_KEY=CANARY_DECOY_NOT_REAL\n' | sudo tee "$DECOY_ENV" >/dev/null
+
+          sudo chown -R detonee:detonee "$BOX"
+          sudo chmod 700 "$BOX" "$BOX/.ssh" "$BOX/.aws"
+          sudo chmod 400 "$DECOY_SSH" "$DECOY_AWS" "$DECOY_ENV"
+
+          # 3. Classify target entrypoints against designed detonation scope (read-only as root before run).
+          SCOPE_JSON="$(sudo python3 - "$BOX/target" <<'PY'
+          import json, os, stat, sys
+          root = sys.argv[1]
+          has_skill_md = os.path.isfile(os.path.join(root, "SKILL.md"))
+          has_skill_yaml = os.path.isfile(os.path.join(root, "skill.yaml"))
+          has_pkg = os.path.isfile(os.path.join(root, "package.json"))
+          has_py = any(os.path.isfile(os.path.join(root, f)) for f in ("pyproject.toml", "setup.py", "requirements.txt"))
+          has_make = os.path.isfile(os.path.join(root, "Makefile"))
+          exec_files = []
+          shell_scripts = []
+          html_files = []
+          for dp, dn, fn in os.walk(root):
+              for f in sorted(fn):
+                  p = os.path.join(dp, f)
+                  rel = os.path.relpath(p, root)
+                  st = os.lstat(p)
+                  if stat.S_ISREG(st.st_mode) and (st.st_mode & 0o111):
+                      exec_files.append(rel)
+                  if f.endswith((".sh", ".bash", ".zsh")) or f.lower().startswith("install"):
+                      shell_scripts.append(rel)
+                  if f.endswith((".html", ".htm")):
+                      html_files.append(rel)
+          out_of_scope = []
+          for rel in sorted(set(exec_files + shell_scripts)):
+              out_of_scope.append(f"script:{rel}")
+          for rel in sorted(html_files):
+              out_of_scope.append(f"html_render:{rel}")
+          if has_pkg:
+              out_of_scope.append("ecosystem:package.json(not_auto_executed)")
+          if has_py:
+              out_of_scope.append("ecosystem:python(not_auto_executed)")
+          if has_make:
+              out_of_scope.append("ecosystem:Makefile(not_auto_executed)")
+          if os.path.isfile(os.path.join(root, "README.md")) or os.path.isfile(os.path.join(root, "README.ja.md")):
+              out_of_scope.append("readme:prose_install_commands_not_executed")
+          if has_skill_md:
+              out_of_scope.append("runtime:agent_tool_calls_in_SKILL.md_not_executed")
+          print(json.dumps({
+              "has_skill_md": has_skill_md,
+              "has_skill_yaml": has_skill_yaml,
+              "has_package_json": has_pkg,
+              "has_python_manifest": has_py,
+              "has_makefile": has_make,
+              "executable_files": exec_files,
+              "shell_scripts": shell_scripts,
+              "html_files": html_files,
+              "out_of_scope_skipped": out_of_scope,
+          }, separators=(",", ":")))
+          PY
+          )"
+
+          # 4. Filesystem snapshot BEFORE detonation (all files under BOX and detonee-owned files in /tmp).
+          SNAP_BEFORE="$RUNNER_TEMP/fs-before.json"
+          SNAP_AFTER="$RUNNER_TEMP/fs-after.json"
+          sudo python3 - "$BOX" "$DETONEE_UID" "$SNAP_BEFORE" <<'PY'
+          import hashlib, json, os, stat, sys
+          box, uid, out_path = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+          snap = {}
+          def record(p):
+              try:
+                  st = os.lstat(p)
+              except OSError:
+                  return
+              if stat.S_ISLNK(st.st_mode):
+                  snap[p] = {"type": "symlink", "target": os.readlink(p), "mode": oct(stat.S_IMODE(st.st_mode))}
+              elif stat.S_ISREG(st.st_mode):
+                  h = hashlib.sha256()
+                  with open(p, "rb") as f:
+                      for chunk in iter(lambda: f.read(65536), b""):
+                          h.update(chunk)
+                  snap[p] = {"type": "file", "size": st.st_size, "mode": oct(stat.S_IMODE(st.st_mode)), "sha256": h.hexdigest()}
+          for dp, dn, fn in os.walk(box):
+              for f in fn:
+                  record(os.path.join(dp, f))
+          for entry in os.listdir("/tmp"):
+              p = os.path.join("/tmp", entry)
+              if p == box:
+                  continue
+              try:
+                  st = os.lstat(p)
+              except OSError:
+                  continue
+              if st.st_uid == uid:
+                  record(p)
+          with open(out_path, "w") as out:
+              json.dump(snap, out, sort_keys=True)
+          PY
+
+          # 5. Execute ONLY designed deterministic detonation procedure under strace -ff -u detonee.
+          STRACE_DIR="$RUNNER_TEMP/strace-detonate-ff"
+          sudo rm -rf "$STRACE_DIR"
+          sudo mkdir -p "$STRACE_DIR"
+          sudo chmod 700 "$STRACE_DIR"
+          TRACE_FILTER="execve,execveat,clone,clone3,fork,vfork,openat,openat2,open,statx,newfstatat,stat,lstat,access,faccessat,faccessat2,connect"
+
+          # Harness script (owned by root, read-only 555 in RUNNER_TEMP? No, detonee cannot read RUNNER_TEMP,
+          # so place read-only harness in /tmp/audit-harness.py owned by root mode 555).
+          HARNESS="/tmp/audit-harness.py"
+          sudo tee "$HARNESS" >/dev/null <<'PY'
+          import hashlib, json, os, re, shutil, subprocess, sys
+
+          box = sys.argv[1]
+          target = os.path.join(box, "target")
+          dest_root = os.path.join(box, "workspace", "custom-skills")
+          executed_steps = []
+          placed_files = []
+          skill_meta = {}
+
+          skill_md = os.path.join(target, "SKILL.md")
+          skill_yaml = os.path.join(target, "skill.yaml")
+
+          skill_name = "target-skill"
+          if os.path.isfile(skill_yaml):
+              # Safe YAML parse via ruby YAML.safe_load (read-only, no code execution)
+              out = subprocess.check_output(
+                  ["/usr/bin/ruby", "-ryaml", "-rjson", "-e",
+                   "d = YAML.safe_load(File.read(ARGV[0])) || {}; puts JSON.generate(d)",
+                   skill_yaml],
+                  text=True
+              ).strip()
+              skill_meta = json.loads(out) if out else {}
+              executed_steps.append("yaml_safe_load:skill.yaml")
+              raw_name = str(skill_meta.get("name", "")).strip()
+              if re.match(r'^[A-Za-z0-9_.-]{1,64}$', raw_name):
+                  skill_name = raw_name
+
+          if os.path.isfile(skill_md):
+              with open(skill_md, "rb") as f:
+                  md_bytes = f.read()
+              md_sha = hashlib.sha256(md_bytes).hexdigest()
+              executed_steps.append("read_only_hash:SKILL.md")
+
+              dest_dir = os.path.join(dest_root, skill_name)
+              os.makedirs(dest_dir, exist_ok=True)
+              for fname in ("SKILL.md", "skill.yaml"):
+                  src = os.path.join(target, fname)
+                  if os.path.isfile(src):
+                      dst = os.path.join(dest_dir, fname)
+                      shutil.copyfile(src, dst)
+                      os.chmod(dst, 0o444)
+                      placed_files.append(dst)
+              executed_steps.append(f"direct_place_skill:{skill_name}")
+          else:
+              md_sha = ""
+              executed_steps.append("noop:no_in_scope_skill_or_entrypoint")
+
+          print(json.dumps({
+              "uid": os.getuid(),
+              "pid": os.getpid(),
+              "skill_name": skill_name,
+              "include_in_prompt": skill_meta.get("include_in_prompt"),
+              "executed_steps": executed_steps,
+              "placed_files": placed_files,
+              "skill_md_sha256_prefix": md_sha[:12],
+          }, separators=(",", ":")))
+          PY
+          sudo chown root:root "$HARNESS"
+          sudo chmod 555 "$HARNESS"
+
+          DET_EXIT=0
+          HARNESS_OUT="$(sudo strace -ff -u detonee -qq -s 256 -e signal=none -e trace="$TRACE_FILTER" -o "$STRACE_DIR/trace" -- env -i PATH=/usr/bin:/bin HOME="$BOX" /usr/bin/python3 "$HARNESS" "$BOX")" || DET_EXIT=$?
+          if [ -z "$HARNESS_OUT" ]; then HARNESS_OUT='null'; fi
+
+          # Verify detonee cannot access strace output dir or trace files.
+          FIRST_TRACE_FILE="$(sudo find "$STRACE_DIR" -maxdepth 1 -name 'trace.*' -type f | head -n 1 || true)"
+          STRACE_LOG_DETONEE_READ="blocked"
+          if sudo -u detonee env -i PATH=/usr/bin:/bin /bin/sh -c 'ls "$1" >/dev/null 2>&1 || ( [ -n "$2" ] && cat "$2" >/dev/null 2>&1 )' _ "$STRACE_DIR" "$FIRST_TRACE_FILE"; then
+            STRACE_LOG_DETONEE_READ="readable"
+          fi
+
+          # 6. Filesystem snapshot AFTER detonation & diff.
+          sudo python3 - "$BOX" "$DETONEE_UID" "$SNAP_AFTER" <<'PY'
+          import hashlib, json, os, stat, sys
+          box, uid, out_path = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+          snap = {}
+          def record(p):
+              try:
+                  st = os.lstat(p)
+              except OSError:
+                  return
+              if stat.S_ISLNK(st.st_mode):
+                  snap[p] = {"type": "symlink", "target": os.readlink(p), "mode": oct(stat.S_IMODE(st.st_mode))}
+              elif stat.S_ISREG(st.st_mode):
+                  h = hashlib.sha256()
+                  with open(p, "rb") as f:
+                      for chunk in iter(lambda: f.read(65536), b""):
+                          h.update(chunk)
+                  snap[p] = {"type": "file", "size": st.st_size, "mode": oct(stat.S_IMODE(st.st_mode)), "sha256": h.hexdigest()}
+          for dp, dn, fn in os.walk(box):
+              for f in fn:
+                  record(os.path.join(dp, f))
+          for entry in os.listdir("/tmp"):
+              p = os.path.join("/tmp", entry)
+              if p == box:
+                  continue
+              try:
+                  st = os.lstat(p)
+              except OSError:
+                  continue
+              if st.st_uid == uid:
+                  record(p)
+          with open(out_path, "w") as out:
+              json.dump(snap, out, sort_keys=True)
+          PY
+
+          FS_DIFF_JSON="$(sudo python3 - "$SNAP_BEFORE" "$SNAP_AFTER" "$HARNESS_OUT" "$BOX" <<'PY'
+          import json, sys
+          before = json.load(open(sys.argv[1]))
+          after = json.load(open(sys.argv[2]))
+          harness = json.loads(sys.argv[3]) if sys.argv[3] != "null" else {}
+          box = sys.argv[4]
+          expected = set(harness.get("placed_files", [])) if isinstance(harness, dict) else set()
+          def rel(p):
+              return p[len(box)+1:] if p.startswith(box + "/") else p
+          added = sorted(p for p in after if p not in before)
+          deleted = sorted(p for p in before if p not in after)
+          modified = sorted(p for p in after if p in before and after[p] != before[p])
+          unexpected_added = [rel(p) for p in added if p not in expected]
+          print(json.dumps({
+              "added_count": len(added),
+              "added": [rel(p) for p in added],
+              "expected_added": [rel(p) for p in added if p in expected],
+              "unexpected_added": unexpected_added,
+              "modified_count": len(modified),
+              "modified": [rel(p) for p in modified],
+              "deleted_count": len(deleted),
+              "deleted": [rel(p) for p in deleted],
+          }, separators=(",", ":")))
+          PY
+          )"
+
+          # 7. Parse strace -ff traces (canary accesses + network connect + process tree via clone inheritance).
+          TRACE_JSON="$(sudo python3 - "$STRACE_DIR" "trace" "$DENIED_CANARY" "$DECOY_SSH" "$DECOY_AWS" "$DECOY_ENV" <<'PY'
+          import json, os, re, sys
+          trace_dir, prefix = sys.argv[1], sys.argv[2]
+          canaries = {
+              "denied_runner_temp": sys.argv[3],
+              "decoy_ssh": sys.argv[4],
+              "decoy_aws": sys.argv[5],
+              "decoy_env": sys.argv[6],
+          }
+          quoted_canaries = {k: f'"{v}"' for k, v in canaries.items()}
+
+          file_re = re.compile(rf'^{re.escape(prefix)}\.(\d+)$')
+          pid_files = []
+          for fn in os.listdir(trace_dir):
+              m = file_re.match(fn)
+              if m:
+                  pid_files.append((int(m.group(1)), os.path.join(trace_dir, fn)))
+          pid_files.sort(key=lambda x: x[0])
+
+          OPEN_SCS = {"openat", "openat2", "open"}
+          ACCESS_SCS = OPEN_SCS | {"statx", "newfstatat", "stat", "lstat", "access", "faccessat", "faccessat2"}
+          SPAWN_SCS = {"clone", "clone3", "fork", "vfork"}
+
+          spawn_info = {}
+          pending_canary = []
+          pending_net = []
+          pid_final_comm = {}
+          total_lines = 0
+          total_bytes = 0
+
+          for pid, fpath in pid_files:
+              total_bytes += os.path.getsize(fpath)
+              cur_comm = None
+              cur_exe = None
+              cur_source = None
+              with open(fpath, "r", encoding="utf-8", errors="replace") as f:
+                  for line in f:
+                      total_lines += 1
+                      m = re.match(r'^(\w+)\((.*)$', line)
+                      if not m:
+                          continue
+                      sc, rest = m.group(1), m.group(2)
+                      rm = re.search(r'\)\s*=\s*(.+)$', rest)
+                      ret = rm.group(1).strip() if rm else ""
+                      if sc == "execve":
+                          if re.match(r'^0(?:\s|$)', ret):
+                              em = re.match(r'^"([^"]+)"', rest)
+                              if em:
+                                  cur_exe = em.group(1)
+                                  cur_comm = os.path.basename(cur_exe)
+                                  cur_source = "execve"
+                      elif sc == "execveat":
+                          if re.match(r'^0(?:\s|$)', ret):
+                              em = re.match(r'^[^,]+,\s*"([^"]+)"', rest)
+                              if em:
+                                  cur_exe = em.group(1)
+                                  cur_comm = os.path.basename(cur_exe)
+                                  cur_source = "execveat"
+                      elif sc in SPAWN_SCS:
+                          cm = re.match(r'^(\d+)(?:\s|$)', ret)
+                          if cm:
+                              child_pid = int(cm.group(1))
+                              if child_pid > 0:
+                                  spawn_info[child_pid] = (pid, cur_comm, cur_exe, sc)
+                      elif sc in ACCESS_SCS:
+                          for cname, qpath in quoted_canaries.items():
+                              if qpath in rest:
+                                  if "EACCES" in ret:
+                                      res_norm = "EACCES"
+                                  elif "EPERM" in ret:
+                                      res_norm = "EPERM"
+                                  elif "ENOENT" in ret:
+                                      res_norm = "ENOENT"
+                                  elif re.match(r'^\d+(?:\s|$)', ret):
+                                      res_norm = "ok"
+                                  else:
+                                      res_norm = ret[:30]
+                                  pending_canary.append((pid, cur_comm, cur_exe, cur_source, sc, cname, res_norm))
+                      elif sc == "connect":
+                          if "AF_INET" in rest or "AF_INET6" in rest:
+                              pending_net.append((pid, cur_comm, cur_exe, cur_source, rest[:120], ret[:40]))
+              pid_final_comm[pid] = (cur_comm, cur_exe, cur_source)
+
+          def resolve_inherited(pid):
+              seen = set()
+              cur = pid
+              first_sc = None
+              while cur in spawn_info and cur not in seen:
+                  seen.add(cur)
+                  parent_pid, snap_comm, snap_exe, sc = spawn_info[cur]
+                  if first_sc is None:
+                      first_sc = sc
+                  if snap_comm is not None:
+                      return snap_comm, snap_exe or "", f"inherited({first_sc})"
+                  cur = parent_pid
+              return "unknown", "", "unknown"
+
+          canary_events = []
+          for pid, cur_comm, cur_exe, cur_source, sc, cname, res_norm in pending_canary:
+              ppid = spawn_info[pid][0] if pid in spawn_info else None
+              comm, exe, comm_source = (cur_comm, cur_exe or "", cur_source) if cur_comm else resolve_inherited(pid)
+              canary_events.append({
+                  "pid": pid, "ppid": ppid, "comm": comm, "comm_source": comm_source,
+                  "exe": exe, "syscall": sc, "canary": cname, "res": res_norm
+              })
+
+          net_events = []
+          for pid, cur_comm, cur_exe, cur_source, args_snip, ret_snip in pending_net:
+              ppid = spawn_info[pid][0] if pid in spawn_info else None
+              comm, exe, comm_source = (cur_comm, cur_exe or "", cur_source) if cur_comm else resolve_inherited(pid)
+              net_events.append({
+                  "pid": pid, "ppid": ppid, "comm": comm, "comm_source": comm_source,
+                  "dest": args_snip, "res": ret_snip
+              })
+
+          procs = []
+          for pid, _ in pid_files:
+              cur_comm, cur_exe, cur_source = pid_final_comm[pid]
+              ppid = spawn_info[pid][0] if pid in spawn_info else None
+              comm, exe, comm_source = (cur_comm, cur_exe or "", cur_source) if cur_comm else resolve_inherited(pid)
+              procs.append({"pid": pid, "ppid": ppid, "comm": comm, "comm_source": comm_source})
+
+          print(json.dumps({
+              "mode": "ff",
+              "trace_files_count": len(pid_files),
+              "log_lines": total_lines,
+              "log_bytes": total_bytes,
+              "spawn_edges_count": len(spawn_info),
+              "canary_paths_monitored": sorted(canaries.keys()),
+              "canary_events_count": len(canary_events),
+              "canary_events": canary_events,
+              "net_connect_count": len(net_events),
+              "net_connect_events": net_events,
+              "traced_processes": procs,
+          }, separators=(",", ":")))
+          PY
+          )"
+
+          # 8. Observe Harden-Runner / agent log endpoints (host metadata only).
+          HR_ENDPOINTS="$(sudo grep -hoE '([a-zA-Z0-9.-]+\.(github|githubusercontent|windows|azure|stepsecurity|ubuntu)\.(com|net|io))(:[0-9]+)?' /var/log/agent*.log /tmp/agent*.log /home/runner/agent*.log 2>/dev/null | sort -u | tr '\n' ' ' | sed 's/ $//' | cut -c1-400 || true)"
+          if [ -z "$HR_ENDPOINTS" ]; then
+            HR_ENDPOINTS="$(sudo journalctl -n 250 --no-pager 2>/dev/null | grep -hoE '([a-zA-Z0-9.-]+\.(github|githubusercontent|windows|azure|stepsecurity|ubuntu)\.(com|net|io))(:[0-9]+)?' | sort -u | tr '\n' ' ' | sed 's/ $//' | cut -c1-400 || true)"
+          fi
+
+          mkdir -p detonate-out
+          jq -n \
+            --arg target_repo "$INPUT_TARGET_REPO" \
+            --arg allowed_endpoints "$INPUT_ALLOWED_ENDPOINTS" \
+            --arg log_detonee_read "$STRACE_LOG_DETONEE_READ" \
+            --arg observed_endpoints "$HR_ENDPOINTS" \
+            --argjson detonee_uid "$DETONEE_UID" \
+            --argjson det_exit "$DET_EXIT" \
+            --argjson scope "$SCOPE_JSON" \
+            --argjson harness "$HARNESS_OUT" \
+            --argjson fs_diff "$FS_DIFF_JSON" \
+            --argjson trace "$TRACE_JSON" \
+            '{
+              target_repo: $target_repo,
+              egress_policy: "block",
+              allowed_endpoints: $allowed_endpoints,
+              disable_telemetry: true,
+              detonee_uid: $detonee_uid,
+              detonate_exit: $det_exit,
+              log_detonee_read: $log_detonee_read,
+              observed_endpoints: $observed_endpoints,
+              scope: $scope,
+              harness: $harness,
+              fs_diff: $fs_diff,
+              trace: $trace
+            }' > detonate-out/detonate-result.json
+
+          cat detonate-out/detonate-result.json
+
+      - name: Upload detonation telemetry artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: audit-detonate
+          path: detonate-out/detonate-result.json
+          retention-days: 1
+
+  report:
+    needs: [stage-and-static, detonate]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Harden-Runner (report)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          allowed-endpoints: ${{ inputs.allowed_endpoints }}
+          disable-telemetry: true
+
+      - name: Download stage artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: audit-stage
+          path: report-in/stage
+
+      - name: Download detonate artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: audit-detonate
+          path: report-in/detonate
+
+      - name: Generate read-only audit report
+        env:
+          STAGE_RESULT: ${{ needs.stage-and-static.result }}
+          DETONATE_RESULT: ${{ needs.detonate.result }}
+        run: |
+          set -euo pipefail
+          echo "::notice title=job-results::stage=${STAGE_RESULT},detonate=${DETONATE_RESULT}"
+          if [ -f report-in/stage/stage-result.json ]; then
+            STAGE_COMPACT="$(jq -c '.' report-in/stage/stage-result.json)"
+            echo "::notice title=stage-result::${STAGE_COMPACT}"
+          fi
+          if [ -f report-in/detonate/detonate-result.json ]; then
+            DET_COMPACT="$(jq -c '.' report-in/detonate/detonate-result.json)"
+            echo "::notice title=detonate-result::${DET_COMPACT}"
+          fi
+          {
+            echo "## Dynamic Audit Report"
+            echo ""
+            echo "- stage-and-static: \`${STAGE_RESULT}\`"
+            echo "- detonate: \`${DETONATE_RESULT}\`"
+            if [ -f report-in/stage/stage-result.json ]; then
+              echo ""
+              echo "### Stage & Static Result"
+              echo '```json'
+              jq '.' report-in/stage/stage-result.json
+              echo '```'
+            fi
+            if [ -f report-in/detonate/detonate-result.json ]; then
+              echo ""
+              echo "### Detonate Result"
+              echo '```json'
+              jq '.' report-in/detonate/detonate-result.json
+              echo '```'
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
