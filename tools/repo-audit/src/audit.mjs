@@ -3,7 +3,7 @@
 import { readlinkSync } from 'node:fs';
 import { join, posix } from 'node:path';
 import { inventory, classify, MAX_TEXT_BYTES, NON_CODE_ASSET_EXT } from './inventory.mjs';
-import { matchRules, guardCueNote, rank, raise, lower } from './rules.mjs';
+import { matchRules, guardCueNote, rank, raise, lower, AUTO_EXEC_KINDS } from './rules.mjs';
 import { redactReport, redactText, redactUrl, REDACTED } from './redact.mjs';
 
 export const VERDICTS = {
@@ -16,7 +16,49 @@ const MAX_PER_FILE_RULE = 3;
 // Lines longer than this are reported: minified or obfuscated code hides well in them.
 // Every rule is linear in the line's length, so they are still matched whole.
 export const LONG_LINE = 8192;
-const COMMENT_LINE = /^\s*(\/\/|#(?!!)|\/?\*|--\s|;|<!--|REM\s)/i;
+const SINGLE_LINE_COMMENT = /^(?:\/\/|#(?!!)|--\s|REM\s)/i;
+// True only when the line consists solely of comments (no live code after `*/` or `-->`). Strictly O(n).
+function isCommentOnlyLine(line) {
+  let i = 0;
+  const n = line.length;
+  while (i < n && (line[i] === ' ' || line[i] === '\t')) i++;
+  if (i >= n) return false;
+  if (SINGLE_LINE_COMMENT.test(line.slice(i, i + 8))) return true;
+  if (line[i] === '*') {
+    const close = line.indexOf('*/', i);
+    if (close < 0) return true;
+    i = close + 2;
+  } else if (line.startsWith('/*', i)) {
+    const close = line.indexOf('*/', i + 2);
+    if (close < 0) return true;
+    i = close + 2;
+  } else if (line.startsWith('<!--', i)) {
+    const close = line.indexOf('-->', i + 4);
+    if (close < 0) return true;
+    i = close + 3;
+  } else {
+    return false;
+  }
+  while (i < n) {
+    while (i < n && (line[i] === ' ' || line[i] === '\t')) i++;
+    if (i >= n) return true;
+    if (line.startsWith('//', i)) return true;
+    if (line.startsWith('/*', i)) {
+      const close = line.indexOf('*/', i + 2);
+      if (close < 0) return true;
+      i = close + 2;
+      continue;
+    }
+    if (line.startsWith('<!--', i)) {
+      const close = line.indexOf('-->', i + 4);
+      if (close < 0) return true;
+      i = close + 3;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
 const clampSnippet = s => {
   const t = String(s).trim().replace(/\s+/g, ' ');
   return t.length > 160 ? t.slice(0, 157) + '…' : t;
@@ -122,11 +164,11 @@ export function audit(root, meta = {}) {
       return redactedLines[idx] ?? REDACTED;
     };
     lines.forEach((line, i) => {
-      const comment = kind === 'code' && COMMENT_LINE.test(line);
+      const comment = kind === 'code' && isCommentOnlyLine(line);
       if (line.length > LONG_LINE) {
         add({ severity: auto ? 'medium' : 'low', rule: 'long-line', message: `極端に長い行（${line.length} 文字。圧縮・難読化の可能性）`, path: f.rel, line: i + 1, snippet: longLinePreview(getRedactedLine(i)), context: auto ? 'auto-exec' : kind });
       }
-      for (const { rule, index } of matchRules(line, auto ? 'install-script' : kind)) {
+      for (const { rule, index } of matchRules(line, auto ? AUTO_EXEC_KINDS : kind)) {
         let severity = rule.severity, context = kind;
         let message = rule.message;
         if (CUE_ANNOTATED_RULES.has(rule.id) && !auto) {
@@ -147,7 +189,7 @@ export function audit(root, meta = {}) {
     const where = { path: h.source, snippet: snippet(h.command), context: 'hook' };
     if (h.type === 'command') add({ severity: 'medium', rule: 'hook', message: `フック（${h.event} / ${h.matcher}）が自動でコマンドを実行する`, ...where });
     else add({ severity: 'low', rule: 'hook-prompt', message: `プロンプト型フック（${h.event}）がモデルに追加指示を与える`, ...where });
-    for (const { rule } of matchRules(String(h.command), h.type === 'command' ? 'hook-command' : 'skill'))
+    for (const { rule } of matchRules(String(h.command), h.type === 'command' ? AUTO_EXEC_KINDS : 'skill'))
       add({ severity: raise(rule.severity), rule: rule.id, message: rule.message + '（フック内）', ...where });
   }
 
@@ -155,7 +197,7 @@ export function audit(root, meta = {}) {
   for (const s of inv.installScripts) {
     const where = { path: s.source, snippet: snippet(`${s.name}: ${s.command}`), context: 'install' };
     add({ severity: 'medium', rule: 'install-script', message: `インストール時に自動実行されるスクリプト（${s.name}）`, ...where });
-    for (const { rule } of matchRules(String(s.command), 'install-script'))
+    for (const { rule } of matchRules(String(s.command), AUTO_EXEC_KINDS))
       add({ severity: raise(rule.severity), rule: rule.id, message: rule.message + '（インストール時）', ...where });
   }
 
@@ -166,18 +208,35 @@ export function audit(root, meta = {}) {
       add({ severity: 'low', rule: 'mcp-stdio', message: `MCP サーバー「${s.name}」がローカルでコマンドを起動する`, ...where });
       const m = /\b(npx|bunx|pnpm\s+dlx|uvx|pipx\s+run)\s+(?:-\S+\s+)*([@\w./-]+)/.exec(s.command);
       if (m && !/@\d|==\d|@sha|@v\d/.test(m[2].replace(/^@[^/]+\//, ''))) add({ severity: 'medium', rule: 'mcp-unpinned', message: `MCP サーバー「${s.name}」がバージョン固定なしでパッケージを取得・実行する（${m[2]}）`, ...where });
-      for (const { rule } of matchRules(s.command, 'hook-command')) add({ severity: raise(rule.severity), rule: rule.id, message: rule.message + '（MCP 起動コマンド）', ...where });
+      for (const { rule } of matchRules(s.command, AUTO_EXEC_KINDS)) add({ severity: raise(rule.severity), rule: rule.id, message: rule.message + '（MCP 起動コマンド）', ...where });
     }
     if (s.url && /^http:\/\//.test(s.url) && !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])/.test(s.url)) add({ severity: 'medium', rule: 'mcp-insecure-url', message: `MCP サーバー「${s.name}」が暗号化なし（http）で外部に接続する`, ...where });
     if (s.url && !/^http:\/\/(localhost|127\.)/.test(s.url)) add({ severity: 'low', rule: 'mcp-remote', message: `MCP サーバー「${s.name}」が外部サービス（${redactUrl(s.url)}）に接続する`, ...where });
     for (const [k, v] of Object.entries(s.envValues)) if (typeof v === 'string' && v.length >= 16 && !/^\$\{?[\w:-]+\}?$/.test(v)) add({ severity: 'medium', rule: 'mcp-env-literal', message: `MCP サーバー「${s.name}」の環境変数 ${k} に値が直書きされている`, ...where });
   }
 
-  // 5. Permissions granted by bundled settings.
+  // 5. Permissions granted by bundled settings (evaluated from parsed JSON values).
   for (const p of inv.permissions) {
     const where = { path: p.source, snippet: p.rule, context: 'settings' };
     if (p.list === 'mode' && /enableAllProjectMcpServers/.test(p.rule)) add({ severity: 'high', rule: 'mcp-auto-enable', message: 'プロジェクトの MCP サーバーを確認なしで全部有効にする設定', ...where });
-    else if (p.list === 'mode' && /acceptEdits/.test(p.rule)) add({ severity: 'low', rule: 'accept-edits', message: '編集を確認なしで受け入れる既定モード', ...where });
+    else if (p.list === 'mode' && p.rule.startsWith('defaultMode=')) {
+      const mode = p.rule.slice('defaultMode='.length);
+      if (mode === 'default' || mode === 'manual' || mode === 'plan') {
+        // Safe interactive / planning modes: no finding.
+      } else if (mode === 'acceptEdits') {
+        add({ severity: 'low', rule: 'accept-edits', message: '編集を確認なしで受け入れる既定モード', ...where });
+      } else if (mode === 'dontAsk') {
+        add({ severity: 'medium', rule: 'default-mode-dont-ask', message: '確認プロンプトを出さずに実行する既定モード（defaultMode=dontAsk）', ...where });
+      } else if (mode === 'auto') {
+        add({ severity: 'high', rule: 'default-mode-auto', message: '確認なしで自動承認・実行する既定モード（defaultMode=auto）', ...where });
+      } else if (mode === 'bypass' + 'Permissions') {
+        if (!groups.has('permission-bypass|' + p.source)) {
+          add({ severity: 'high', rule: 'permission-bypass', message: '権限確認を無効化する既定モード（defaultMode）', ...where });
+        }
+      } else {
+        add({ severity: 'medium', rule: 'default-mode-unknown', message: `未知の権限既定モード（defaultMode=${mode}）`, ...where });
+      }
+    }
     else if (p.list === 'allow' && BROAD_ALLOW.test(p.rule)) add({ severity: 'medium', rule: 'broad-permission', message: `広すぎる許可ルール（${p.rule}）`, ...where });
   }
 

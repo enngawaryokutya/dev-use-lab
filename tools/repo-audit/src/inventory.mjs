@@ -399,17 +399,171 @@ export function inventory(root) {
 
   // Files that run automatically: scripts referenced from hooks, MCP commands and install scripts.
   inv.autoExec = new Set();
-  const refRe = /(?:\$\{?CLAUDE_PLUGIN_ROOT\}?|\$\{?CLAUDE_PROJECT_DIR\}?|\.)?\/?([A-Za-z0-9_.\-/]+\.(?:sh|bash|zsh|py|m?js|cjs|ts|rb|pl|ps1))\b/g;
+  // Anchor non-$ starts at path-character boundaries so long extensionless tokens scan in O(n).
+  const refRe = /(?:(?:\$\{?CLAUDE_PLUGIN_ROOT\}?|\$\{?CLAUDE_PROJECT_DIR\}?)['"]?\/?|(?<![A-Za-z0-9_.\-/])\.?\/?)([A-Za-z0-9_.\-/]+\.(?:sh|bash|zsh|py|m?js|cjs|ts|rb|pl|ps1))\b/g;
   const pluginRoots = inv.plugins.map(p => p.root);
-  const resolveRefs = (cmd, source) => {
-    const srcRoot = dirname(dirname(source)) === '.' ? '' : dirname(dirname(source));
-    for (const m of String(cmd).matchAll(refRe)) {
-      const ref = m[1].replace(/^\.\//, '');
-      for (const base of new Set(['', srcRoot, dirname(source), ...pluginRoots])) {
-        const cand = toPosix(posix.normalize(posix.join(base, ref)));
-        if (byRel.has(cand)) inv.autoExec.add(cand);
+  const SHELL_INTERPS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh']);
+  const JS_INTERPS = new Set(['node', 'bun', 'tsx', 'ts-node', 'deno']);
+  const PY_INTERPS = new Set(['python', 'python3']);
+  const INTERPRETERS = new Set([...SHELL_INTERPS, ...JS_INTERPS, ...PY_INTERPS, 'ruby', 'perl', 'php', 'pwsh', 'source', '.']);
+  const isInlineCodeFlag = (prog, t) => {
+    if (SHELL_INTERPS.has(prog)) return t === '-c' || (t.startsWith('-') && !t.startsWith('--') && t.includes('c'));
+    if (JS_INTERPS.has(prog)) return t === '-e' || t === '--eval' || t === '-p' || t === '--print';
+    if (PY_INTERPS.has(prog)) return t === '-c' || t === '-m';
+    if (prog === 'pwsh') return /^-?(?:c|command|e|enc|encodedcommand)$/i.test(t);
+    return t === '-e' || t === '-E' || t === '-r';
+  };
+  const IMPLICIT_EXTS = ['.js', '.mjs', '.cjs', '.ts', '/index.js', '/index.mjs', '/index.cjs', '/index.ts'];
+  const stripOuterQuotes = tok => {
+    let start = 0, end = tok.length;
+    while (start < end && (tok[start] === "'" || tok[start] === '"' || tok[start] === '`')) start++;
+    while (end > start && (tok[end - 1] === "'" || tok[end - 1] === '"' || tok[end - 1] === '`')) end--;
+    return tok.slice(start, end);
+  };
+  const tryAddAutoRef = (rawRef, roots, allowImplicitExt, allowLeadingDash = false) => {
+    const unquoted = stripOuterQuotes(rawRef);
+    if (!unquoted || (!allowLeadingDash && unquoted.startsWith('-')) || unquoted.startsWith('/') || unquoted.includes('://')) return false;
+    const ref = unquoted
+      .replace(/^(?:\$\{?CLAUDE_PLUGIN_ROOT\}?|\$\{?CLAUDE_PROJECT_DIR\}?)['"]?\//, '')
+      .replace(/^(?:\.\/)+/, '');
+    if (!ref || ref.startsWith('/') || ref.includes('://')) return false;
+    const hasExt = Boolean(posix.extname(ref));
+    let matched = false;
+    for (const base of roots) {
+      const cand = toPosix(posix.normalize(posix.join(base, ref)));
+      if (byRel.has(cand)) { inv.autoExec.add(cand); matched = true; }
+      if (allowImplicitExt && !hasExt) {
+        for (const ext of IMPLICIT_EXTS) {
+          if (byRel.has(cand + ext)) { inv.autoExec.add(cand + ext); matched = true; }
+        }
       }
     }
+    return matched;
+  };
+  // Single-pass O(n) command tokenizer split into shell sub-commands for extensionless script resolution.
+  const isCmdSep = ch => ch === '\n' || ch === '\r' || ch === ';' || ch === '&' || ch === '|' || ch === '(' || ch === ')' || ch === '`';
+  const isSpace = ch => {
+    const c = ch.charCodeAt(0);
+    return c <= 0x7f ? (c === 0x20 || (c >= 0x09 && c <= 0x0d)) : /\s/.test(ch);
+  };
+  const splitSubCommands = cmd => {
+    const subs = [];
+    let cur = [];
+    let i = 0;
+    const n = cmd.length;
+    while (i < n) {
+      const ch0 = cmd[i];
+      if (isCmdSep(ch0)) {
+        if (cur.length) { subs.push(cur); cur = []; }
+        i++;
+        continue;
+      }
+      if (isSpace(ch0)) {
+        i++;
+        continue;
+      }
+      if (ch0 === '#') {
+        while (i < n && cmd[i] !== '\n' && cmd[i] !== '\r') i++;
+        continue;
+      }
+      if (ch0 === '\\' && i + 1 < n && (cmd[i + 1] === '\n' || cmd[i + 1] === '\r')) {
+        i += (cmd[i + 1] === '\r' && cmd[i + 2] === '\n') ? 3 : 2;
+        continue;
+      }
+      let tok = '';
+      while (i < n && !isCmdSep(cmd[i]) && !isSpace(cmd[i])) {
+        const ch = cmd[i];
+        if (ch === '"' || ch === "'") {
+          i++;
+          while (i < n && cmd[i] !== ch) {
+            if (ch === '"' && cmd[i] === '\\' && i + 1 < n) {
+              if (cmd[i + 1] === '\n' || cmd[i + 1] === '\r') {
+                i += (cmd[i + 1] === '\r' && cmd[i + 2] === '\n') ? 3 : 2;
+                continue;
+              }
+              tok += cmd[i + 1];
+              i += 2;
+              continue;
+            }
+            tok += cmd[i++];
+          }
+          if (i < n && cmd[i] === ch) i++;
+        } else if (ch === '\\' && i + 1 < n) {
+          if (cmd[i + 1] === '\n' || cmd[i + 1] === '\r') {
+            i += (cmd[i + 1] === '\r' && cmd[i + 2] === '\n') ? 3 : 2;
+          } else {
+            tok += cmd[i + 1];
+            i += 2;
+          }
+        } else {
+          tok += cmd[i++];
+        }
+      }
+      if (tok) cur.push(tok);
+    }
+    if (cur.length) subs.push(cur);
+    return subs;
+  };
+  const scanSubCommands = (s, roots, allowShellC) => {
+    for (const tokens of splitSubCommands(s)) {
+      let idx = 0;
+      while (idx < tokens.length) {
+        const b = basename(tokens[idx]);
+        if (b === 'env') {
+          idx++;
+          while (idx < tokens.length && tokens[idx].startsWith('-')) {
+            const fl = tokens[idx++];
+            if (fl === '-u' || fl === '-C' || fl === '--unset' || fl === '--chdir') idx++;
+          }
+          continue;
+        }
+        if (tokens[idx] === 'exec' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) {
+          idx++;
+          continue;
+        }
+        break;
+      }
+      if (idx >= tokens.length) continue;
+      const head = tokens[idx];
+      // 1. Direct execution of an extensionless path in command position (e.g. `./scripts/run-hook`, `${CLAUDE_PLUGIN_ROOT}/bin/run`).
+      if (head.includes('/') && tryAddAutoRef(head, roots, false)) continue;
+      // 2. Interpreter invocation with an extensionless script argument (e.g. `node scripts/post`, `/bin/bash bin/setup`, `python3 hooks/run`).
+      const prog = basename(head).toLowerCase();
+      if (!INTERPRETERS.has(prog)) continue;
+      let argIdx = idx + 1;
+      if (prog === 'deno' && tokens[argIdx] === 'run') argIdx++;
+      let skipNext = false;
+      for (; argIdx < tokens.length; argIdx++) {
+        const t = tokens[argIdx];
+        if (skipNext) { skipNext = false; continue; }
+        if (t === '--') { argIdx++; break; }
+        if (isInlineCodeFlag(prog, t)) {
+          if (allowShellC && SHELL_INTERPS.has(prog) && argIdx + 1 < tokens.length) {
+            scanSubCommands(tokens[argIdx + 1], roots, false);
+          }
+          argIdx = tokens.length;
+          break;
+        }
+        if (t.startsWith('-')) {
+          if (t === '-r' || t === '--require' || t === '--import' || t === '--loader' || (SHELL_INTERPS.has(prog) && t === '-o')) skipNext = true;
+          continue;
+        }
+        tryAddAutoRef(t, roots, JS_INTERPS.has(prog));
+        break;
+      }
+      if (argIdx < tokens.length && tokens[argIdx - 1] === '--') {
+        tryAddAutoRef(tokens[argIdx], roots, JS_INTERPS.has(prog), true);
+      }
+    }
+  };
+  const resolveRefs = (cmd, source) => {
+    const s = String(cmd);
+    const srcRoot = dirname(dirname(source)) === '.' ? '' : dirname(dirname(source));
+    const roots = new Set(['', srcRoot, dirname(source), ...pluginRoots]);
+    for (const m of s.matchAll(refRe)) {
+      tryAddAutoRef(m[0].startsWith('/') ? m[1] : m[0], roots, false);
+    }
+    scanSubCommands(s, roots, true);
   };
   for (const h of inv.hooks) if (h.type === 'command') resolveRefs(h.command, h.source);
   for (const s of inv.mcp) if (s.command) resolveRefs(s.command, s.source);

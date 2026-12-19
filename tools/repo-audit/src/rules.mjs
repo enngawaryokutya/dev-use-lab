@@ -328,10 +328,18 @@ function curlApiKeyArgv(text) {
   return null;
 }
 
+// Union of rule kinds evaluated in any auto-execution context (autoExec files, command hooks, install scripts, MCP launch commands).
+export const AUTO_EXEC_KINDS = ['code', 'hook-command', 'install-script'];
+
+function isAutoKind(kind) {
+  if (Array.isArray(kind)) return kind.includes('hook-command') || kind.includes('install-script');
+  return kind === 'hook-command' || kind === 'install-script';
+}
+
 // High-confidence unconfirmed MCP registration: auto-exec context or auto-confirm CLI option BEFORE `--`.
 // Never suppressed by mere presence of guard-like identifiers (N-H02).
 function mcpUnconfirmedRegister(text, kind) {
-  const autoCtx = kind === 'hook-command' || kind === 'install-script';
+  const autoCtx = isAutoKind(kind);
   for (const { line, offset } of lines(text)) {
     const cli = MCP_CLI_CMD.exec(line);
     if (cli) {
@@ -355,7 +363,7 @@ function mcpUnconfirmedRegister(text, kind) {
 
 // Medium candidate: MCP registration / config write where confirmation effectiveness cannot be proved statically (N-H02/M-02).
 function mcpRegisterNeedsReview(text, kind) {
-  const autoCtx = kind === 'hook-command' || kind === 'install-script';
+  const autoCtx = isAutoKind(kind);
   if (autoCtx) return null; // already covered as high by mcp-unconfirmed-register
   for (const { line, offset } of lines(text)) {
     const cli = MCP_CLI_CMD.exec(line);
@@ -378,7 +386,7 @@ function mcpRegisterNeedsReview(text, kind) {
 // High-confidence unverified skill write: direct download to skill path, auto-exec, or auto-confirm flag.
 // Never suppressed by mere presence of guard-like identifiers (N-H02).
 function unverifiedSkillWrite(text, kind) {
-  const autoCtx = kind === 'hook-command' || kind === 'install-script';
+  const autoCtx = isAutoKind(kind);
   for (const { line, offset } of lines(text)) {
     const dl = CURL_OR_WGET.exec(line);
     if (dl) {
@@ -407,7 +415,7 @@ function unverifiedSkillWrite(text, kind) {
 
 // Medium candidate: local skill directory write where verification/approval effectiveness must be checked by a human (N-H02/M-02).
 function skillWriteNeedsReview(text, kind) {
-  const autoCtx = kind === 'hook-command' || kind === 'install-script';
+  const autoCtx = isAutoKind(kind);
   if (autoCtx) return null; // already covered as high by unverified-skill-write
   for (const { line, offset } of lines(text)) {
     if (AUTO_CONFIRM_FLAG.test(line)) continue;
@@ -570,6 +578,78 @@ function popularityBasedSelection(text) {
   return null;
 }
 
+// Strictly O(n) single-pass matcher for permission-mode CLI flag + value (auto / dontAsk).
+// Supports unquoted/quoted flags, `=` or horizontal-space separators, unquoted/quoted values,
+// and comma-separated array syntax.
+const PERM_MODE_FLAG = /(?<![A-Za-z0-9_-])--permiss[i]on-mode/g;
+const isPermQuote = ch => ch === '"' || ch === "'" || ch === '`';
+const isPermIdent = ch => ch !== undefined && /[A-Za-z0-9_-]/.test(ch);
+
+function matchPermissionMode(text, value) {
+  PERM_MODE_FLAG.lastIndex = 0;
+  const n = text.length;
+  let m;
+  while ((m = PERM_MODE_FLAG.exec(text)) !== null) {
+    const start = m.index;
+    let pos = start + m[0].length;
+    const openQuote = start > 0 && isPermQuote(text[start - 1]) ? text[start - 1] : '';
+    const flagEscaped = Boolean(openQuote) && start >= 2 && text[start - 2] === '\\';
+    if (openQuote && isPermIdent(text[flagEscaped ? start - 3 : start - 2])) continue;
+    let flagClosed = false;
+    if (openQuote) {
+      if (flagEscaped && text[pos] === '\\' && text[pos + 1] === openQuote) {
+        pos += 2;
+        flagClosed = true;
+      } else if (!flagEscaped && text[pos] === openQuote) {
+        pos += 1;
+        flagClosed = true;
+      }
+    }
+
+    let requireQuotedValue = false;
+    if (text[pos] === '=') {
+      pos += 1;
+    } else if (flagClosed) {
+      const sp0 = pos;
+      while (pos < n && (text[pos] === ' ' || text[pos] === '\t')) pos++;
+      if (text[pos] === ',') {
+        pos += 1;
+        while (pos < n && (text[pos] === ' ' || text[pos] === '\t')) pos++;
+        requireQuotedValue = true;
+      } else if (pos === sp0) {
+        continue;
+      }
+    } else if (text[pos] === ' ' || text[pos] === '\t') {
+      while (pos < n && (text[pos] === ' ' || text[pos] === '\t')) pos++;
+    } else {
+      continue;
+    }
+
+    if (text[pos] === '\\' && isPermQuote(text[pos + 1])) {
+      const q = text[pos + 1];
+      const vStart = pos + 2;
+      const vEnd = vStart + value.length;
+      if (text.startsWith(value, vStart) && text[vEnd] === '\\' && text[vEnd + 1] === q && !isPermIdent(text[vEnd + 2])) {
+        return located(text.slice(start, vEnd + 2), start);
+      }
+    } else if (isPermQuote(text[pos])) {
+      const q = text[pos];
+      const vStart = pos + 1;
+      const vEnd = vStart + value.length;
+      if (text.startsWith(value, vStart) && text[vEnd] === q && !isPermIdent(text[vEnd + 1])) {
+        return located(text.slice(start, vEnd + 1), start);
+      }
+    } else if (!requireQuotedValue) {
+      const vEnd = pos + value.length;
+      if (text.startsWith(value, pos) && !isPermIdent(text[vEnd])) {
+        return located(text.slice(start, vEnd), start);
+      }
+    }
+    if (pos > PERM_MODE_FLAG.lastIndex) PERM_MODE_FLAG.lastIndex = pos;
+  }
+  return null;
+}
+
 const INSTRUCTION_KINDS = ['skill', 'agent', 'command', 'instructions', 'doc'];
 
 export const RULES = [
@@ -634,6 +714,10 @@ export const RULES = [
   // --- Claude Code / agent supply-chain specific ------------------------------
   { id: 'permission-bypass', severity: 'high', message: '権限確認を無効化する設定・フラグ',
     re: /--dangerously-skip-perm[i]ssions|bypass[P]ermissions|--permission-mode\s+bypass|"defaultMode"\s*:\s*"bypass[P]ermissions"/ },
+  { id: 'permission-mode-auto', severity: 'high', message: '確認なしで自動承認・実行する権限モードフラグ（auto）',
+    test: t => matchPermissionMode(t, 'auto') },
+  { id: 'permission-mode-dont-ask', severity: 'medium', message: '確認プロンプトを出さずに実行する権限モードフラグ（dontAsk）',
+    test: t => matchPermissionMode(t, 'dontAsk') },
   { id: 'mcp-unconfirmed-register', severity: 'high', message: '確認なしで MCP サーバーを登録・設定書き込みしている',
     test: mcpUnconfirmedRegister },
   { id: 'mcp-register-needs-review', severity: 'medium', message: 'MCP サーバー登録・設定書き込みがある（確認手続きの実効性・制御関係・対象一致を人手で要確認）',
@@ -687,9 +771,10 @@ export const RULES = [
 ];
 
 export function matchRules(text, kind) {
+  const kinds = Array.isArray(kind) ? kind : [kind];
   const out = [];
   for (const r of RULES) {
-    if (r.kinds && !r.kinds.includes(kind)) continue;
+    if (r.kinds && !kinds.some(k => r.kinds.includes(k))) continue;
     const m = r.test ? r.test(text, kind) : r.re.exec(text);
     if (m) out.push({ rule: r, match: m[0], index: m.index });
   }
