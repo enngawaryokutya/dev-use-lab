@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Turns an inventory into findings and a verdict. Static only.
-import { readFileSync, readlinkSync } from 'node:fs';
+import { readlinkSync } from 'node:fs';
 import { join, posix } from 'node:path';
-import { inventory, classify, MAX_TEXT_BYTES } from './inventory.mjs';
+import { inventory, classify, MAX_TEXT_BYTES, NON_CODE_ASSET_EXT } from './inventory.mjs';
 import { matchRules, guardCueNote, rank, raise, lower } from './rules.mjs';
+import { redactReport, redactText, redactUrl, REDACTED } from './redact.mjs';
 
 export const VERDICTS = {
   BLOCK: { label: '導入不可（要対処）', note: '高リスクの指摘があります。内容を確認し、問題が解消されるまで導入しないでください。' },
@@ -16,22 +17,61 @@ const MAX_PER_FILE_RULE = 3;
 // Every rule is linear in the line's length, so they are still matched whole.
 export const LONG_LINE = 8192;
 const COMMENT_LINE = /^\s*(\/\/|#(?!!)|\/?\*|--\s|;|<!--|REM\s)/i;
-const snippet = s => { const t = String(s).trim().replace(/\s+/g, ' '); return t.length > 160 ? t.slice(0, 157) + '…' : t; };
-// Columns count Unicode code points (1-based), not UTF-16 code units.
-function excerptAt(line, index) {
-  const before = Array.from(line.slice(0, index));
-  if (line.length <= 160) return { column: before.length + 1, snippet: snippet(line) };
-  const after = Array.from(line.slice(index));
+const clampSnippet = s => {
+  const t = String(s).trim().replace(/\s+/g, ' ');
+  return t.length > 160 ? t.slice(0, 157) + '…' : t;
+};
+// Mask BEFORE truncating to 160 chars so cut-off tokens/headers can never leak raw secret prefixes or tails.
+const snippet = s => clampSnippet(redactText(String(s)));
+function longLinePreview(redLine) {
+  if (redLine === REDACTED) return REDACTED;
+  let end = Math.min(redLine.length, 512);
+  if (end < redLine.length && (redLine.charCodeAt(end) & 0xFC00) === 0xDC00) end++;
+  return clampSnippet(redLine.slice(0, end));
+}
+// Columns count Unicode code points (1-based) on the RAW line; excerpts always slice the already-redacted full-file line.
+function excerptFromRedacted(rawLine, redLine, index) {
+  const column = Array.from(rawLine.slice(0, index)).length + 1;
+  if (redLine === REDACTED) return { column, snippet: REDACTED };
+  if (redLine.length <= 160) return { column, snippet: clampSnippet(redLine) };
+
+  let redIdx = index;
+  if (redLine !== rawLine) {
+    let lcp = 0;
+    const minLen = Math.min(rawLine.length, redLine.length);
+    while (lcp < minLen && rawLine.charCodeAt(lcp) === redLine.charCodeAt(lcp)) lcp++;
+    let lcs = 0;
+    while (lcs < minLen - lcp && rawLine.charCodeAt(rawLine.length - 1 - lcs) === redLine.charCodeAt(redLine.length - 1 - lcs)) lcs++;
+    if (index <= lcp) redIdx = index;
+    else if (index >= rawLine.length - lcs) redIdx = redLine.length - (rawLine.length - index);
+    else {
+      const approx = redactText(rawLine.slice(0, index)).length;
+      redIdx = Math.min(redLine.length - lcs, Math.max(lcp, approx));
+    }
+  }
+  let winStart = Math.max(0, redIdx - 192);
+  if (winStart > 0 && (redLine.charCodeAt(winStart) & 0xFC00) === 0xDC00) winStart--;
+  let winEnd = Math.min(redLine.length, redIdx + 440);
+  if (winEnd < redLine.length && (redLine.charCodeAt(winEnd) & 0xFC00) === 0xDC00) winEnd++;
+  const before = Array.from(redLine.slice(winStart, redIdx));
+  const after = Array.from(redLine.slice(redIdx, winEnd));
   return {
-    column: before.length + 1,
-    snippet: (before.length > 48 ? '…' : '') + before.slice(-48).join('')
-      + after.slice(0, 110).join('') + (after.length > 110 ? '…' : ''),
+    column,
+    snippet: (winStart > 0 || before.length > 48 ? '…' : '') + before.slice(-48).join('')
+      + after.slice(0, 110).join('') + (winEnd < redLine.length || after.length > 110 ? '…' : ''),
   };
 }
 const BROAD_ALLOW = /^(Bash|Bash\(\*?(:\*)?\)|WebFetch|WebFetch\(\*\)|Write|Edit|Write\(\*\*?\)|Edit\(\*\*?\)|mcp__\w*\*?)$|curl|wget|rm |sudo|ssh /;
 const CUE_ANNOTATED_RULES = new Set(['mcp-register-needs-review', 'skill-write-needs-review']);
 // Rules whose severity must not be softened inside `doc` (README etc.) files.
 const NO_DOC_SOFTEN = new Set(['pipe-to-shell', 'mcp-register-needs-review', 'skill-write-needs-review']);
+
+function unscannedSeverity(st, auto) {
+  if (auto) return 'high';
+  if (st.kind === 'doc') return 'low';
+  if (st.reason === 'size-limit' && NON_CODE_ASSET_EXT.test(st.path)) return 'low';
+  return 'medium';
+}
 
 export function audit(root, meta = {}) {
   const inv = inventory(root);
@@ -65,18 +105,27 @@ export function audit(root, meta = {}) {
     }
   };
 
-  // 1. Line-by-line and file-level rules on every readable text file.
-  const binaries = new Set(inv.binaries.map(b => b.path));
+  // 1. Line-by-line rules on every decoded text file (bounded & decoded once in inventory()).
+  // Pattern matching runs on RAW lines; excerpts read from lazily computed full-file redacted lines
+  // (preserving exact 1-to-1 line alignment) so multiline quotes, PEM blocks, and Python env defaults never leak.
   for (const f of inv.files) {
-    if (f.size > MAX_TEXT_BYTES || binaries.has(f.rel)) continue;
+    const text = inv._decoded.get(f.rel);
+    if (text === undefined) continue;
     let kind = classify(f.rel);
     if (kind === 'other') kind = 'code';
     const auto = inv.autoExec.has(f.rel);
-    // A leading byte-order mark is normal in XML/Windows files, not hidden text.
-    const lines = readFileSync(f.abs, 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/);
+    const normText = text.replace(/\r\n/g, '\n');
+    const lines = normText.split('\n');
+    let redactedLines = null;
+    const getRedactedLine = idx => {
+      if (redactedLines === null) redactedLines = redactText(normText, { preserveLines: true }).split('\n');
+      return redactedLines[idx] ?? REDACTED;
+    };
     lines.forEach((line, i) => {
       const comment = kind === 'code' && COMMENT_LINE.test(line);
-      if (line.length > LONG_LINE) add({ severity: auto ? 'medium' : 'low', rule: 'long-line', message: `極端に長い行（${line.length} 文字。圧縮・難読化の可能性）`, path: f.rel, line: i + 1, snippet: snippet(line), context: auto ? 'auto-exec' : kind });
+      if (line.length > LONG_LINE) {
+        add({ severity: auto ? 'medium' : 'low', rule: 'long-line', message: `極端に長い行（${line.length} 文字。圧縮・難読化の可能性）`, path: f.rel, line: i + 1, snippet: longLinePreview(getRedactedLine(i)), context: auto ? 'auto-exec' : kind });
+      }
       for (const { rule, index } of matchRules(line, auto ? 'install-script' : kind)) {
         let severity = rule.severity, context = kind;
         let message = rule.message;
@@ -88,7 +137,7 @@ export function audit(root, meta = {}) {
         else if (comment) { severity = lower(severity); context = 'comment'; }
         else if (auto) { severity = raise(severity); context = 'auto-exec'; }
         else if (kind === 'doc' && !NO_DOC_SOFTEN.has(rule.id)) severity = lower(severity);
-        add({ severity, rule: rule.id, message, path: f.rel, line: i + 1, ...excerptAt(line, index), context });
+        add({ severity, rule: rule.id, message, path: f.rel, line: i + 1, ...excerptFromRedacted(line, getRedactedLine(i), index), context });
       }
     });
   }
@@ -120,7 +169,7 @@ export function audit(root, meta = {}) {
       for (const { rule } of matchRules(s.command, 'hook-command')) add({ severity: raise(rule.severity), rule: rule.id, message: rule.message + '（MCP 起動コマンド）', ...where });
     }
     if (s.url && /^http:\/\//.test(s.url) && !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])/.test(s.url)) add({ severity: 'medium', rule: 'mcp-insecure-url', message: `MCP サーバー「${s.name}」が暗号化なし（http）で外部に接続する`, ...where });
-    if (s.url && !/^http:\/\/(localhost|127\.)/.test(s.url)) add({ severity: 'low', rule: 'mcp-remote', message: `MCP サーバー「${s.name}」が外部サービス（${s.url}）に接続する`, ...where });
+    if (s.url && !/^http:\/\/(localhost|127\.)/.test(s.url)) add({ severity: 'low', rule: 'mcp-remote', message: `MCP サーバー「${s.name}」が外部サービス（${redactUrl(s.url)}）に接続する`, ...where });
     for (const [k, v] of Object.entries(s.envValues)) if (typeof v === 'string' && v.length >= 16 && !/^\$\{?[\w:-]+\}?$/.test(v)) add({ severity: 'medium', rule: 'mcp-env-literal', message: `MCP サーバー「${s.name}」の環境変数 ${k} に値が直書きされている`, ...where });
   }
 
@@ -137,12 +186,33 @@ export function audit(root, meta = {}) {
     if (/(^|[,\s])Bash(\(\*\))?($|[,\s])/.test(s.tools)) add({ severity: 'low', rule: 'skill-bash', message: `「${s.name}」が Bash を制限なしで許可している`, path: s.path, snippet: s.tools, context: classify(s.path) });
   }
 
-  // 7. Opaque or escaping files.
-  for (const b of inv.binaries) {
-    const auto = inv.autoExec.has(b.path);
-    if (b.type === 'executable') add({ severity: auto ? 'high' : 'medium', rule: 'binary-executable', message: '中身を読めない実行ファイルが含まれている' + (auto ? '（自動実行される）' : ''), path: b.path, context: 'binary' });
-    else if (/\.(png|jpe?g|gif|webp|ico|svg|pdf|woff2?|ttf|otf|zip|gz)$/i.test(b.path)) continue;
-    else add({ severity: 'low', rule: 'binary-file', message: 'バイナリファイル（静的検査の対象外）', path: b.path, context: 'binary' });
+  // 7. Unscanned, partially scanned, opaque, or escaping files reflected directly into severity/verdict.
+  for (const st of inv.fileStates) {
+    if (st.status === 'scanned' || st.status === 'skipped-asset') continue;
+    const auto = inv.autoExec.has(st.path);
+    const autoNote = auto ? '（自動実行される）' : '';
+    if (st.status === 'partial') {
+      add({
+        severity: auto ? 'high' : 'medium',
+        rule: 'config-json-invalid',
+        message: `設定 JSON を解析できないため構造検査が未完了（${st.reason || 'json-parse-error'}）` + autoNote,
+        path: st.path,
+        context: 'config',
+      });
+      continue;
+    }
+    const sev = unscannedSeverity(st, auto);
+    if (st.reason === 'binary-executable') {
+      add({ severity: auto ? 'high' : 'medium', rule: 'binary-executable', message: '中身を読めない実行ファイルが含まれている' + autoNote, path: st.path, context: 'binary' });
+    } else if (st.reason === 'size-limit') {
+      add({ severity: sev, rule: 'large-file', message: `上限（${Math.round(MAX_TEXT_BYTES / 1024)}KB）を超えるため内容を走査していない` + autoNote, path: st.path, context: 'large' });
+    } else if (st.reason === 'decode-error') {
+      add({ severity: sev, rule: 'decode-error', message: `文字コードを復号できないため内容を走査していない（${st.detail || st.encoding || 'unknown'}）` + autoNote, path: st.path, context: 'unscanned' });
+    } else if (st.reason === 'read-error') {
+      add({ severity: sev, rule: 'read-error', message: `ファイルを読み取れないため内容を走査していない（${st.detail || 'read-error'}）` + autoNote, path: st.path, context: 'unscanned' });
+    } else {
+      add({ severity: sev, rule: 'binary-file', message: 'バイナリファイルのため内容を走査していない' + autoNote, path: st.path, context: 'binary' });
+    }
   }
   for (const l of inv.symlinks) {
     let target = '';
@@ -150,7 +220,6 @@ export function audit(root, meta = {}) {
     const escapes = target.startsWith('/') || target.startsWith('~') || posix.normalize(posix.join(posix.dirname(l), target)).startsWith('..');
     add({ severity: escapes ? 'medium' : 'low', rule: 'symlink', message: escapes ? `リポジトリ外を指すシンボリックリンク（→ ${target}）` : `シンボリックリンク（→ ${target}）`, path: l, context: 'symlink' });
   }
-  for (const p of inv.large) add({ severity: 'info', rule: 'large-file', message: '1MB を超えるため内容を走査していない', path: p, context: 'large' });
   if (inv.files.some(f => f.rel === '.gitmodules')) add({ severity: 'low', rule: 'submodules', message: 'サブモジュールは取得・走査していない（別途監査が必要）', path: '.gitmodules', context: 'config' });
 
   findings.sort((a, b) => rank(a.severity) - rank(b.severity) || String(a.path).localeCompare(String(b.path)) || (a.line || 0) - (b.line || 0));
@@ -160,15 +229,26 @@ export function audit(root, meta = {}) {
       g.kept[0].more = g.more;
     }
   }
-  const verdict = counts.high ? 'BLOCK' : counts.medium ? 'REVIEW' : 'PASS';
-  return { meta: { ...meta, scannedAt: new Date().toISOString(), files: inv.files.length }, verdict, counts, findings, inventory: summarize(inv) };
+  const hasUnscanned = inv.fileStates.some(s => s.status === 'unscanned' || s.status === 'partial');
+  const verdict = counts.high ? 'BLOCK' : (counts.medium || hasUnscanned) ? 'REVIEW' : 'PASS';
+  return redactReport({ meta: { ...meta, scannedAt: new Date().toISOString(), files: inv.files.length }, verdict, counts, findings, inventory: summarize(inv) });
 }
 
 function summarize(inv) {
+  const scanSummary = { total: inv.fileStates.length, scanned: 0, partial: 0, unscanned: 0, skippedAsset: 0 };
+  for (const st of inv.fileStates) {
+    if (st.status === 'scanned') scanSummary.scanned++;
+    else if (st.status === 'partial') scanSummary.partial++;
+    else if (st.status === 'skipped-asset') scanSummary.skippedAsset++;
+    else scanSummary.unscanned++;
+  }
   return {
     skills: inv.skills, agents: inv.agents, commands: inv.commands, instructions: inv.instructions,
     hooks: inv.hooks, mcp: inv.mcp.map(({ envValues, ...s }) => s), plugins: inv.plugins,
     permissions: inv.permissions, installScripts: inv.installScripts,
     autoExec: [...inv.autoExec].sort(), binaries: inv.binaries, symlinks: inv.symlinks, skippedDirs: inv.skipped,
+    configJson: inv.configJson,
+    fileStates: inv.fileStates,
+    scanSummary,
   };
 }

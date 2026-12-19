@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
-// Markdown report (Japanese). JSON output is the audit object itself.
+// Markdown & JSON report formatters. Output is always passed through the redaction layer.
 import { VERDICTS } from './audit.mjs';
-import { visible } from './sanitize.mjs';
+import { visible, jsonSafe } from './sanitize.mjs';
+import { redactReport } from './redact.mjs';
 
 const SEV_LABEL = { high: '高', medium: '中', low: '低', info: '情報' };
 // Every string that can come from the audited repository goes through esc():
@@ -14,7 +15,12 @@ function table(head, rows) {
   return `| ${head.join(' | ')} |\n|${head.map(() => '---').join('|')}|\n` + rows.map(r => `| ${r.join(' | ')} |`).join('\n') + '\n';
 }
 
-export function toMarkdown(r) {
+export function toJson(r) {
+  return jsonSafe(JSON.stringify(redactReport(r), null, 2)) + '\n';
+}
+
+export function toMarkdown(raw) {
+  const r = redactReport(raw);
   const v = VERDICTS[r.verdict], inv = r.inventory, m = r.meta;
   const out = [];
   out.push(`# 導入監査レポート：${esc(m.target || '')}`, '');
@@ -33,18 +39,29 @@ export function toMarkdown(r) {
   out.push(`### 権限設定（${inv.permissions.length}）`, '', table(['ルール', '種類', '定義場所'], inv.permissions.map(p => [code(p.rule), esc(p.list), code(p.source)])));
   out.push(`### インストール時スクリプト（${inv.installScripts.length}）`, '', table(['名前', 'コマンド', '定義場所'], inv.installScripts.map(s => [esc(s.name), code(s.command), code(s.source)])));
   if (inv.autoExec.length) out.push('### 自動実行されるファイル', '', inv.autoExec.map(p => `- ${code(p)}`).join('\n') + '\n');
+  const unscanned = (inv.fileStates || []).filter(s => s.status === 'unscanned' || s.status === 'partial');
+  if (unscanned.length) {
+    out.push(`### 未走査・部分走査のファイル（${unscanned.length}）`, '',
+      table(['場所', '種類', '状態', '理由'], unscanned.map(s => [code(s.path), esc(s.kind), esc(s.status), esc(s.reason || '—')])));
+  }
 
   out.push('## 指摘', '');
-  if (!r.findings.length) out.push('_指摘はありません。_', '');
+  const totalAll = Object.values(r.counts || {}).reduce((a, b) => a + b, 0);
+  if (!r.findings.length && !totalAll) out.push('_指摘はありません。_', '');
   for (const sev of ['high', 'medium', 'low', 'info']) {
     const list = r.findings.filter(f => f.severity === sev);
-    if (!list.length) continue;
-    out.push(`### ${SEV_LABEL[sev]}（${list.length}）`, '');
-    out.push(table(['内容', '場所', '該当箇所'], list.map(f => [
-      esc(f.message) + (f.more ? `（ほか${f.more}件）` : ''),
-      code(f.path + (f.line ? ':' + f.line + (f.column ? ':' + f.column : '') : '')),
-      f.snippet ? code(f.snippet) : '—',
-    ])));
+    const total = r.counts?.[sev] ?? list.length;
+    if (!list.length && !total) continue;
+    out.push(`### ${SEV_LABEL[sev]}（表示 ${list.length} 件／全 ${total} 件）`, '');
+    if (list.length) {
+      out.push(table(['内容', '場所', '該当箇所'], list.map(f => [
+        esc(f.message) + (f.more ? `（ほか${f.more}件）` : ''),
+        code(f.path + (f.line ? ':' + f.line + (f.column ? ':' + f.column : '') : '')),
+        f.snippet ? code(f.snippet) : '—',
+      ])));
+    } else {
+      out.push('_同一ファイル・同一ルールの上限により一覧は省略されています。_\n');
+    }
   }
   out.push('## この検査の限界', '',
     '- 静的なパターン検査です。対象のコードは一切実行していません。見つからないことは安全の保証ではありません。',
