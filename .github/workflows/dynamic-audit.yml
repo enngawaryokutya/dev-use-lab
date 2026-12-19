@@ -132,9 +132,10 @@ jobs:
             symlinks: (.inventory.symlinks | length)
           }' stage-out/static-audit.json)"
 
-          # Hard gate: NEVER allow detonation when static audit verdict is BLOCK.
+          # Hard gate: allow detonation ONLY for an explicit PASS or REVIEW verdict.
+          # BLOCK, an empty/null verdict, or any unexpected value never detonates (fail closed).
           ALLOW_DETONATE="false"
-          if [ "$VERDICT" != "BLOCK" ]; then
+          if [ "$VERDICT" = "PASS" ] || [ "$VERDICT" = "REVIEW" ]; then
             ALLOW_DETONATE="true"
             # Stage clean working tree without .git metadata/hooks.
             mkdir -p stage-out/target
@@ -199,10 +200,10 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Defense-in-depth re-check of BLOCK gate.
+          # Defense-in-depth re-check of the gate: only an explicit PASS or REVIEW may detonate.
           STATIC_VERDICT="$(jq -r '.verdict' staged/stage-result.json)"
-          if [ "$STATIC_VERDICT" = "BLOCK" ]; then
-            echo "Refusing detonation for BLOCK verdict" >&2
+          if [ "$STATIC_VERDICT" != "PASS" ] && [ "$STATIC_VERDICT" != "REVIEW" ]; then
+            echo "Refusing detonation for verdict: $STATIC_VERDICT" >&2
             exit 2
           fi
 

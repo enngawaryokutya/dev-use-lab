@@ -7,9 +7,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { audit } from '../src/audit.mjs';
-import { toMarkdown } from '../src/report.mjs';
+import { toMarkdown, toJson } from '../src/report.mjs';
 import { rank } from '../src/rules.mjs';
-import { jsonSafe } from '../src/sanitize.mjs';
 
 const USAGE = 'usage: repo-audit <path | https://… .git | gh:owner/repo> [--ref <branch>] [--format md|json] [--out <file>] [--fail-on high|medium|low|never] [--keep]';
 
@@ -74,7 +73,7 @@ export function main(argv) {
 
   try {
     const result = audit(root, meta);
-    const text = o.format === 'json' ? jsonSafe(JSON.stringify(result, null, 2)) + '\n' : toMarkdown(result);
+    const text = o.format === 'json' ? toJson(result) : toMarkdown(result);
     if (o.out) writeFileSync(o.out, text); else process.stdout.write(text);
     console.error(`verdict: ${result.verdict} (high ${result.counts.high}, medium ${result.counts.medium}, low ${result.counts.low})`);
     if (o.failOn === 'never') return 0;
