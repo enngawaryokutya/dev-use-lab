@@ -315,18 +315,38 @@ jobs:
           if [ -f ss-out/skillspector.json ]; then
             # SkillSpector 2.14.0 JSON: findings are under "issues" (each with id,
             # category, severity), the score under "risk_assessment". Counts only.
+            # Completeness: status, file counts, analyzer ids/statuses and reason
+            # codes only (SkillSpector's own enums); no paths, messages or snippets.
             REPORT_SUMMARY="$(jq -c '
               def counts(f): map(f | tostring) | group_by(.) | map({key: .[0], value: length}) | from_entries;
               (.issues // []) as $issues
               | {
-                  execution_successful: (.execution_successful // null),
+                  execution_successful: .execution_successful,
                   analysis_status: (.analysis_completeness.status // null),
                   risk_assessment: ((.risk_assessment // {}) | {score, severity, recommendation, max_issue_severity}),
                   issues: ($issues | length),
                   issues_by_severity: ($issues | counts(.severity)),
                   issues_by_category: ($issues | counts(.category)),
                   issues_by_rule: ($issues | counts(.id)),
-                  suppressed_count: (.suppressed_count // 0)
+                  suppressed_count: (.suppressed_count // 0),
+                  completeness: ((.analysis_completeness // {}) as $c | {
+                    status: ($c.status // null),
+                    is_complete: $c.is_complete,
+                    coverage_percent: ($c.coverage_percent // null),
+                    files: {
+                      fully_inspected: ($c.fully_inspected_files // null),
+                      partially_inspected: ($c.partially_inspected_files // null),
+                      entirely_uninspected: ($c.entirely_uninspected_files // null)
+                    },
+                    analyzers_by_status: (($c.analyzer_statuses // []) | counts(.status)),
+                    analyzers_not_completed: (($c.analyzer_statuses // [])
+                      | map(select(.status != "completed" and .status != "not_applicable")
+                            | "\(.analyzer_id // "?"):\(.status // "?"):\(.reason_code // "-")")
+                      | unique | .[:40]),
+                    exception_reasons: (($c.ledger_exceptions // []) | counts(.reason_code)),
+                    limitations_count: (($c.limitations // []) | length),
+                    warnings_count: (($c.warnings // []) | length)
+                  })
                 }' ss-out/skillspector.json 2>/dev/null || echo '{"report":"unparsed"}')"
           fi
           jq -n \
