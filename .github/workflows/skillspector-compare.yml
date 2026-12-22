@@ -313,12 +313,21 @@ jobs:
           cp "$RUNNER_TEMP/scan-stdout.txt" "$RUNNER_TEMP/scan-stderr.txt" ss-out/
           REPORT_SUMMARY='{"report":"missing"}'
           if [ -f ss-out/skillspector.json ]; then
-            REPORT_SUMMARY="$(jq -c '{
-              top_level_keys: (keys),
-              risk_score: (.risk_score // .risk.score // null),
-              findings: ((.findings // []) | length),
-              findings_by_severity: ((.findings // []) | group_by(.severity) | map({key: (.[0].severity | tostring), value: length}) | from_entries)
-            }' ss-out/skillspector.json 2>/dev/null || echo '{"report":"unparsed"}')"
+            # SkillSpector 2.14.0 JSON: findings are under "issues" (each with id,
+            # category, severity), the score under "risk_assessment". Counts only.
+            REPORT_SUMMARY="$(jq -c '
+              def counts(f): map(f | tostring) | group_by(.) | map({key: .[0], value: length}) | from_entries;
+              (.issues // []) as $issues
+              | {
+                  execution_successful: (.execution_successful // null),
+                  analysis_status: (.analysis_completeness.status // null),
+                  risk_assessment: ((.risk_assessment // {}) | {score, severity, recommendation, max_issue_severity}),
+                  issues: ($issues | length),
+                  issues_by_severity: ($issues | counts(.severity)),
+                  issues_by_category: ($issues | counts(.category)),
+                  issues_by_rule: ($issues | counts(.id)),
+                  suppressed_count: (.suppressed_count // 0)
+                }' ss-out/skillspector.json 2>/dev/null || echo '{"report":"unparsed"}')"
           fi
           jq -n \
             --arg target_repo "$INPUT_TARGET_REPO" \
