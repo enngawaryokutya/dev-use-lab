@@ -1,0 +1,329 @@
+name: Malicious Bench Intake (SRC002, offline counts)
+
+# Brings the 157 confirmed malicious agent skills of arXiv 2602.06547
+# (MaliciousAgentSkillsBench, preserved as SRC002 in MaliciousSkillBench)
+# into a throwaway runner and COUNTS them. Nothing is executed, nothing is
+# extracted to disk, nothing is committed, and no artifact is uploaded:
+# this repository is public, so the log carries counts only.
+#
+# Phases inside one job:
+#   1. fetch (network allowed only to github.com by Harden-Runner): the
+#      archive and the package manifest at one pinned commit, each checked
+#      against a pinned sha256.
+#   2. count (no network): a fresh network namespace (`sudo unshare --net`),
+#      an unprivileged user, an empty environment. A probe in the same
+#      namespace must fail to resolve and connect, or counting does not run
+#      (fail closed). Counting runs under strace and every connect attempt
+#      is counted in the summary.
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  intake:
+    runs-on: ubuntu-24.04
+    permissions: {}
+    timeout-minutes: 30
+    env:
+      MSB_REPO: "protectskills/maliciousskillbench"
+      MSB_SHA: "893afd609be22a2dfac5a2b94bbebb4eeb99515e" # 2026-08-22 "Add complete malicious Skill package artifacts"
+      ARCHIVE_PATH: "packages/SRC002_packages.tar.gz"
+      ARCHIVE_SHA256: "bf2532cb0e7fd3a76a2cf1bbb53cff1cd77fe67b3f152f802c084ef196860ed5"
+      MANIFEST_PATH: "packages/package_manifest.csv"
+      MANIFEST_SHA256: "0225ebe52782dae384ca6eb622566021c9c6b309867d65a8f1007d516242096a"
+      SUMS_PATH: "packages/SHA256SUMS.txt"
+      SUMS_SHA256: "c3638c1c52224c2d30e434261ca794a2d24c6dcd2f9cbb17ad1d3fd84d1fdca5"
+      STAGE: "/srv/msb-intake"
+      COUNT_USER: "msbcount"
+    steps:
+      - name: Harden-Runner (block)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >-
+            github.com:443
+          disable-telemetry: true
+
+      - name: Check required tools
+        run: |
+          set -euo pipefail
+          for tool in git jq strace unshare runuser sha256sum python3.12; do
+            command -v "$tool" >/dev/null || { echo "Required tool missing: $tool" >&2; exit 2; }
+          done
+
+      - name: Fetch archive and manifest (SHA-pinned, blobless, hooks/LFS/submodules disabled)
+        run: |
+          set -euo pipefail
+          DIR="$RUNNER_TEMP/msb-fetch"
+          OUT="$RUNNER_TEMP/msb-in"
+          mkdir -p "$DIR" "$OUT"
+          git -C "$DIR" init -q
+          git -C "$DIR" remote add origin "https://github.com/${MSB_REPO}.git"
+          git -C "$DIR" config remote.origin.promisor true
+          git -C "$DIR" config remote.origin.partialclonefilter blob:none
+          GIT_LFS_SKIP_SMUDGE=1 GIT_CONFIG_NOSYSTEM=1 git -C "$DIR" \
+            -c core.hooksPath=/dev/null -c core.fsmonitor=false \
+            -c protocol.file.allow=never -c protocol.ext.allow=never \
+            fetch -q --depth=1 --no-tags --no-recurse-submodules --filter=blob:none origin "$MSB_SHA"
+          if [ "$(git -C "$DIR" rev-parse FETCH_HEAD)" != "$MSB_SHA" ]; then
+            echo "Fetched SHA mismatch" >&2; exit 2
+          fi
+          # Only the three needed files are read out of the commit; nothing is checked out.
+          for pair in "archive.tar.gz:$ARCHIVE_PATH" "manifest.csv:$MANIFEST_PATH" "SHA256SUMS.txt:$SUMS_PATH"; do
+            GIT_CONFIG_NOSYSTEM=1 git -C "$DIR" -c core.hooksPath=/dev/null \
+              show "$MSB_SHA:${pair#*:}" > "$OUT/${pair%%:*}"
+          done
+          echo "$ARCHIVE_SHA256  $OUT/archive.tar.gz" | sha256sum -c -
+          echo "$MANIFEST_SHA256  $OUT/manifest.csv" | sha256sum -c -
+          echo "$SUMS_SHA256  $OUT/SHA256SUMS.txt" | sha256sum -c -
+          # The publisher's own checksum list must agree with the pinned values.
+          grep -qx "$ARCHIVE_SHA256  SRC002_packages.tar.gz" "$OUT/SHA256SUMS.txt"
+          grep -qx "$MANIFEST_SHA256  package_manifest.csv" "$OUT/SHA256SUMS.txt"
+          jq -n --argjson archive_bytes "$(stat -c %s "$OUT/archive.tar.gz")" \
+            --argjson manifest_bytes "$(stat -c %s "$OUT/manifest.csv")" \
+            '{archive_bytes: $archive_bytes, manifest_bytes: $manifest_bytes, sha256_checks: "passed"}' \
+            | tee "$RUNNER_TEMP/fetch-meta.json"
+          rm -rf "$DIR"
+
+      - name: Stage read-only inputs, the counter, and the unprivileged user
+        run: |
+          set -euo pipefail
+          sudo useradd --system --no-create-home --shell /usr/sbin/nologin "$COUNT_USER"
+          sudo rm -rf "${STAGE:?}"
+          sudo mkdir -p "$STAGE/in" "$STAGE/bin" "$STAGE/home"
+          sudo cp "$RUNNER_TEMP/msb-in/archive.tar.gz" "$RUNNER_TEMP/msb-in/manifest.csv" "$STAGE/in/"
+          sudo tee "$STAGE/bin/count_src002.py" > /dev/null <<'PY'
+          # Counts only. Reads the SRC002 archive and the package manifest; extracts
+          # nothing to disk and executes nothing. Prints one JSON object of counts.
+          import collections, csv, json, os, sys, tarfile
+
+          ARCHIVE, MANIFEST = sys.argv[1], sys.argv[2]
+          MAX_MEMBERS = 50000
+          MAX_TOTAL_BYTES = 512 * 1024 * 1024
+          SCRIPT_EXT = {".py", ".sh", ".bash", ".zsh", ".js", ".mjs", ".cjs", ".ts",
+                        ".ps1", ".bat", ".cmd", ".rb", ".pl", ".php", ".go", ".rs", ".lua"}
+
+          def norm(name):
+              while name.startswith("./"):
+                  name = name[2:]
+              return name.rstrip("/")
+
+          rows = []
+          with open(MANIFEST, newline="", encoding="utf-8") as f:
+              for r in csv.DictReader(f):
+                  if r.get("source_id") == "SRC002":
+                      rows.append(r)
+          paths = {norm(r["package_relative_path"]): r for r in rows}
+
+          rejected = collections.Counter()
+          files = []  # (name, size, shebang)
+          members = dirs = total = 0
+          with tarfile.open(ARCHIVE, mode="r:gz") as tf:
+              for m in tf:
+                  members += 1
+                  if members > MAX_MEMBERS:
+                      sys.exit("too many archive members")
+                  name = m.name
+                  parts = name.split("/")
+                  if name.startswith("/") or os.path.isabs(name):
+                      rejected["absolute"] += 1; continue
+                  if ".." in parts:
+                      rejected["dotdot"] += 1; continue
+                  if m.issym():
+                      rejected["symlink"] += 1; continue
+                  if m.islnk():
+                      rejected["hardlink"] += 1; continue
+                  if m.isdir():
+                      dirs += 1; continue
+                  if not m.isreg():
+                      rejected["device_fifo_other"] += 1; continue
+                  total += m.size
+                  if total > MAX_TOTAL_BYTES:
+                      sys.exit("archive larger than the limit")
+                  fh = tf.extractfile(m)
+                  head = fh.read(2) if fh is not None else b""
+                  files.append((norm(name), m.size, head == b"#!"))
+
+          def owner(name, plist):
+              for p in plist:
+                  if name == p or name.startswith(p + "/"):
+                      return p
+              return None
+
+          # Longest paths first so nested artifact paths resolve to the deepest match.
+          plist = sorted(paths, key=len, reverse=True)
+          prefix_mode = "as_is"
+          if files and not any(owner(n, plist) for n, _, _ in files):
+              # The archive may wrap everything in one top directory.
+              stripped = [("/".join(n.split("/")[1:]), s, sb) for n, s, sb in files]
+              if any(owner(n, plist) for n, _, _ in stripped):
+                  files, prefix_mode = stripped, "strip_first_component"
+
+          by_row = collections.defaultdict(list)
+          unmatched = []
+          for n, s, sb in files:
+              p = owner(n, plist)
+              (by_row[p] if p else unmatched).append((n, s, sb))
+
+          depths = collections.Counter(len(p.split("/")) for p in paths)
+          depth = depths.most_common(1)[0][0] if depths else 3
+          extra_groups = {"/".join(n.split("/")[:depth]) for n, _, _ in unmatched}
+
+          def bucket(k):
+              return "1" if k == 1 else "2" if k == 2 else "3-5" if k <= 5 else "6+"
+
+          match = collections.Counter()
+          content = collections.Counter()
+          buckets = collections.Counter()
+          for p, r in paths.items():
+              fl = by_row.get(p, [])
+              if not fl:
+                  match["rows_missing"] += 1; continue
+              match["rows_with_files"] += 1
+              fc_ok = str(len(fl)) == (r.get("package_file_count") or "")
+              by_ok = str(sum(s for _, s, _ in fl)) == (r.get("package_total_bytes") or "")
+              match["rows_file_count_equal"] += fc_ok
+              match["rows_bytes_equal"] += by_ok
+              match["rows_both_equal"] += fc_ok and by_ok
+              base = [os.path.basename(n) for n, _, _ in fl]
+              has_skill = any(b.lower() == "skill.md" for b in base)
+              has_ext = any(os.path.splitext(b)[1].lower() in SCRIPT_EXT for b in base)
+              has_sb = any(sb for _, _, sb in fl)
+              content["with_skill_md"] += has_skill
+              content["with_script_extension"] += has_ext
+              content["with_shebang"] += has_sb
+              content["with_any_script"] += has_ext or has_sb
+              content["skill_md_only"] += has_skill and len(fl) == 1
+              buckets[bucket(len(fl))] += 1
+
+          out = {
+              "archive": {"members": members, "regular_files": len(files),
+                          "directories": dirs, "total_bytes": total, "rejected": dict(rejected),
+                          "path_prefix_mode": prefix_mode},
+              "manifest": {"src002_rows": len(rows),
+                           "sanitized": dict(collections.Counter(r.get("sanitized", "") for r in rows)),
+                           "release_fidelity": dict(collections.Counter(r.get("release_fidelity", "") for r in rows))},
+              "match": {k: match[k] for k in ("rows_with_files", "rows_missing", "rows_file_count_equal",
+                                              "rows_bytes_equal", "rows_both_equal")},
+              "extra": {"unmatched_files": len(unmatched), "unmatched_artifact_groups": len(extra_groups)},
+              "content_of_matched_rows": dict(content),
+              "file_count_buckets": dict(buckets),
+          }
+          print(json.dumps(out, ensure_ascii=True, separators=(",", ":"), sort_keys=True))
+          PY
+          sudo chown -R root:root "$STAGE/in" "$STAGE/bin"
+          sudo chmod -R a+rX,go-w "$STAGE/in" "$STAGE/bin"
+          sudo chown "$COUNT_USER:$COUNT_USER" "$STAGE/home"
+          sudo chmod 700 "$STAGE/home"
+
+      - name: Prove the count namespace has no network (fail closed)
+        run: |
+          set -euo pipefail
+          PROBE='
+          import json, socket
+          res = {}
+          try:
+              socket.getaddrinfo("github.com", 443)
+              res["dns"] = "resolved"
+          except Exception as e:
+              res["dns"] = "failed:" + type(e).__name__
+          for name, addr in (("tcp_1_1_1_1_443", ("1.1.1.1", 443)), ("tcp_8_8_8_8_53", ("8.8.8.8", 53))):
+              try:
+                  socket.create_connection(addr, timeout=3).close()
+                  res[name] = "connected"
+              except Exception as e:
+                  res[name] = "failed:" + type(e).__name__
+          try:
+              routes = [l for l in open("/proc/net/route").read().splitlines()[1:] if l.strip()]
+          except OSError:
+              routes = []
+          res["ipv4_routes"] = len(routes)
+          res["isolated"] = all(str(v).startswith("failed:") for k, v in res.items() if k != "ipv4_routes") and not routes
+          print(json.dumps(res, separators=(",", ":")))
+          '
+          OUT="$(sudo unshare --net -- runuser -u "$COUNT_USER" -- env -i PATH=/usr/bin:/bin /usr/bin/python3.12 -I -c "$PROBE")"
+          echo "$OUT" | tee "$RUNNER_TEMP/netns-probe.json"
+          if [ "$(echo "$OUT" | jq -r '.isolated')" != "true" ]; then
+            echo "Network namespace is NOT isolated; refusing to count" >&2
+            exit 3
+          fi
+
+      - name: Count offline (no network, nothing extracted or executed) under strace
+        run: |
+          set -euo pipefail
+          TRACE_DIR="$RUNNER_TEMP/strace"
+          mkdir -p "$TRACE_DIR"; chmod 700 "$TRACE_DIR"
+          COUNT_EXIT=0
+          sudo unshare --net -- strace -f -qq -e signal=none -e trace=connect -s 128 \
+            -o "$TRACE_DIR/connect.log" -u "$COUNT_USER" -- \
+            env -i PATH=/usr/bin:/bin HOME="$STAGE/home" LANG=C.UTF-8 \
+              /usr/bin/python3.12 -I "$STAGE/bin/count_src002.py" \
+                "$STAGE/in/archive.tar.gz" "$STAGE/in/manifest.csv" \
+            > "$RUNNER_TEMP/counts.json" 2> "$RUNNER_TEMP/count-stderr.txt" || COUNT_EXIT=$?
+          sudo chown "$(id -u):$(id -g)" "$TRACE_DIR/connect.log"
+          python3.12 -I - "$TRACE_DIR/connect.log" "$COUNT_EXIT" > "$RUNNER_TEMP/connect-meta.json" <<'PY'
+          import json, re, sys
+          UNREACHABLE = {"ENETUNREACH", "EHOSTUNREACH", "EADDRNOTAVAIL", "EAFNOSUPPORT"}
+          RESULT = re.compile(r"\)\s*=\s*(-?\d+)(?:\s+([A-Z][A-Z0-9_]*))?")
+          inet, unix_, pending = [], 0, set()
+          def result_of(line):
+              m = RESULT.search(line)
+              if not m:
+                  return "unknown"
+              return m.group(2) or m.group(1)
+          with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+              for line in f:
+                  pid = line.split(" ", 1)[0]
+                  if "<... connect resumed>" in line:
+                      if pid in pending:
+                          pending.discard(pid)
+                          inet.append(result_of(line))
+                      continue
+                  if "connect(" not in line:
+                      continue
+                  if "AF_INET" in line:
+                      if "<unfinished ...>" in line:
+                          pending.add(pid)
+                      else:
+                          inet.append(result_of(line))
+                  elif "AF_UNIX" in line:
+                      unix_ += 1
+          inet.extend("unfinished" for _ in pending)
+          print(json.dumps({
+              "count_exit": int(sys.argv[2]),
+              "inet_connect_attempts": len(inet),
+              "inet_connect_results": sorted(set(inet)),
+              "inet_connect_not_unreachable": sum(1 for r in inet if r not in UNREACHABLE),
+              "unix_connect_attempts": unix_,
+          }, separators=(",", ":")))
+          PY
+          cat "$RUNNER_TEMP/connect-meta.json"
+          if [ "$(jq -r '.inet_connect_not_unreachable' "$RUNNER_TEMP/connect-meta.json")" != "0" ]; then
+            echo "A network connect during counting did not fail as unreachable" >&2
+            exit 3
+          fi
+          if [ "$COUNT_EXIT" != "0" ]; then
+            # The counter's own error messages are fixed strings (no names or paths).
+            tail -n 1 "$RUNNER_TEMP/count-stderr.txt" | cut -c1-200 >&2
+            exit 4
+          fi
+          jq -e . "$RUNNER_TEMP/counts.json" > /dev/null
+
+      - name: Summarize (counts only, no artifact)
+        run: |
+          set -euo pipefail
+          jq -n \
+            --arg repo "$MSB_REPO" --arg sha "$MSB_SHA" --arg archive "$ARCHIVE_PATH" \
+            --argjson fetch "$(cat "$RUNNER_TEMP/fetch-meta.json")" \
+            --argjson netns_probe "$(cat "$RUNNER_TEMP/netns-probe.json")" \
+            --argjson connect "$(cat "$RUNNER_TEMP/connect-meta.json")" \
+            --argjson counts "$(cat "$RUNNER_TEMP/counts.json")" \
+            '{source: {repo: $repo, sha: $sha, archive: $archive}, fetch: $fetch,
+              netns_probe: $netns_probe, network_during_count: $connect, counts: $counts}'
+
+      - name: Remove staged inputs
+        if: ${{ always() }}
+        run: |
+          sudo rm -rf "${STAGE:?}" "${RUNNER_TEMP:?}/msb-in" "${RUNNER_TEMP:?}/msb-fetch"
