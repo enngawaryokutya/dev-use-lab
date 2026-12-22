@@ -7,6 +7,7 @@ GitHub Actions + Harden-Runner を用いた動的監査の較正・検証用リ�
 - `tools/repo-audit/`: 静的監査ツール `repo-audit` の固定複製（MIT License、外部依存なし・Node.js 標準モジュールのみ）
 - `fixtures/noop-calibration/noop.sh`: 較正実行専用の無害な何もしないスクリプト
 - `.github/workflows/dynamic-audit-calibration.yml`: `workflow_dispatch` 専用の 3 ジョブ構成（`stage-and-static` → `detonate` → `report`）
+- `.github/workflows/skillspector-compare.yml`: `workflow_dispatch` 専用。NVIDIA SkillSpector v2.14.0 を比べる相手として、ネットワークのない名前空間（`sudo unshare --net`）・権限なしユーザー・`--no-llm`・手元の OSV データで 1 件の固定コミットに対して動かす。走査の前に名前空間で通信できないことを確かめ、できたら走査しない。結果は判定に使わない
 
 ## セキュリティ設計原則
 

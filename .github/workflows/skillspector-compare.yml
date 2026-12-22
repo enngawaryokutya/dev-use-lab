@@ -1,0 +1,351 @@
+name: SkillSpector Compare (offline)
+
+# Runs NVIDIA SkillSpector v2.14.0 as a comparison scanner against one pinned,
+# public target. SkillSpector's results are NOT used for any verdict.
+#
+# Two phases inside one job:
+#   1. prepare (network allowed only to the Harden-Runner allowlist below):
+#      fetch the target and SkillSpector's uv.lock at pinned SHAs, install
+#      dependencies with lock hashes, install the SkillSpector wheel after a
+#      sha256 check, download OSV snapshots.
+#   2. scan (no network): a fresh network namespace (`sudo unshare --net`),
+#      an unprivileged user, an empty environment, `--no-llm`, local OSV data.
+#      A probe in the same namespace must fail to resolve and connect, or the
+#      scan does not run (fail closed). The scan runs under strace and every
+#      connect attempt is counted in the summary.
+#
+# The log prints counts only. Full JSON goes to a 1-day artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_repo:
+        description: "Public GitHub owner/repo to scan"
+        required: true
+        type: string
+      target_sha:
+        description: "40-char lowercase hex commit SHA (pinned target commit)"
+        required: true
+        type: string
+      target_subdir:
+        description: "Optional relative directory inside the target to scan (empty = whole repository)"
+        required: false
+        default: ""
+        type: string
+
+permissions: {}
+
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    permissions: {}
+    timeout-minutes: 45
+    env:
+      SS_REPO: "NVIDIA/skillspector"
+      SS_SHA: "507556b02a3025923859f9e6bc3b539d46ef8c4e" # tag v2.14.0
+      SS_WHEEL_URL: "https://files.pythonhosted.org/packages/2e/41/daeae520d50b40641eea81f4da62f507bd041ead1839f5dafc41e54a3494/skillspector-2.14.0-py3-none-any.whl"
+      SS_WHEEL_SHA256: "c3e5b68d1094562676cfaf2b12c15935cac06f7b9e9916498cec6b61419109af"
+      UV_WHEEL_URL: "https://files.pythonhosted.org/packages/3c/02/3b4eb5ec9e7fa1dc7d195a09e46dbc828ba671f728d7fe257ae6ec77c7b5/uv-0.13.15-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl"
+      UV_WHEEL_SHA256: "58264a947daa2a6da71cd7d63542c0cb3369e70aec905fa13d936d7c67c93b28"
+      OSV_BASE_URL: "https://osv-vulnerabilities.storage.googleapis.com"
+      VENV_DIR: "/opt/skillspector/venv"
+      STAGE: "/srv/skillspector-scan"
+      SCAN_USER: "ssscan"
+    steps:
+      - name: Harden-Runner (block)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >-
+            github.com:443
+            files.pythonhosted.org:443
+            osv-vulnerabilities.storage.googleapis.com:443
+          disable-telemetry: true
+
+      - name: Validate inputs
+        env:
+          INPUT_TARGET_REPO: ${{ inputs.target_repo }}
+          INPUT_TARGET_SHA: ${{ inputs.target_sha }}
+          INPUT_TARGET_SUBDIR: ${{ inputs.target_subdir }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$INPUT_TARGET_REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
+            echo "Invalid target_repo format" >&2; exit 2
+          fi
+          if ! printf '%s' "$INPUT_TARGET_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "Invalid target_sha format (40-char lowercase hex required)" >&2; exit 2
+          fi
+          if [ -n "$INPUT_TARGET_SUBDIR" ]; then
+            if ! printf '%s' "$INPUT_TARGET_SUBDIR" | grep -Eq '^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$'; then
+              echo "Invalid target_subdir format" >&2; exit 2
+            fi
+            IFS='/' read -r -a parts <<< "$INPUT_TARGET_SUBDIR"
+            for p in "${parts[@]}"; do
+              if [ "$p" = "." ] || [ "$p" = ".." ] || [ "$p" = ".git" ]; then
+                echo "Invalid target_subdir component" >&2; exit 2
+              fi
+            done
+          fi
+          for tool in git jq strace unshare sha256sum curl python3.12; do
+            command -v "$tool" >/dev/null || { echo "Required tool missing: $tool" >&2; exit 2; }
+          done
+
+      - name: Fetch target and SkillSpector lock (SHA-pinned, hooks/LFS/submodules disabled)
+        env:
+          INPUT_TARGET_REPO: ${{ inputs.target_repo }}
+          INPUT_TARGET_SHA: ${{ inputs.target_sha }}
+        run: |
+          set -euo pipefail
+          safe_fetch() {
+            local repo="$1" sha="$2" dir="$3"
+            rm -rf "$dir"; mkdir -p "$dir"
+            git -C "$dir" init -q
+            git -C "$dir" remote add origin "https://github.com/${repo}.git"
+            GIT_LFS_SKIP_SMUDGE=1 GIT_CONFIG_NOSYSTEM=1 git -C "$dir" \
+              -c core.hooksPath=/dev/null -c core.fsmonitor=false \
+              -c protocol.file.allow=never -c protocol.ext.allow=never \
+              fetch -q --depth=1 --no-tags --no-recurse-submodules origin "$sha"
+            GIT_LFS_SKIP_SMUDGE=1 GIT_CONFIG_NOSYSTEM=1 git -C "$dir" \
+              -c core.hooksPath=/dev/null -c core.fsmonitor=false \
+              checkout -q --detach FETCH_HEAD
+            if [ "$(git -C "$dir" rev-parse HEAD)" != "$sha" ]; then
+              echo "Fetched SHA mismatch for $repo" >&2; exit 2
+            fi
+          }
+          safe_fetch "$INPUT_TARGET_REPO" "$INPUT_TARGET_SHA" "$RUNNER_TEMP/target-fetch"
+          safe_fetch "$SS_REPO" "$SS_SHA" "$RUNNER_TEMP/ss-src"
+          test -f "$RUNNER_TEMP/ss-src/uv.lock"
+
+      - name: Install uv from PyPI wheel (sha256 verified)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/uv-dl" "$RUNNER_TEMP/uv-bin"
+          curl -fsSL --proto '=https' -o "$RUNNER_TEMP/uv-dl/uv.whl" "$UV_WHEEL_URL"
+          echo "$UV_WHEEL_SHA256  $RUNNER_TEMP/uv-dl/uv.whl" | sha256sum -c -
+          python3.12 -I -m zipfile -e "$RUNNER_TEMP/uv-dl/uv.whl" "$RUNNER_TEMP/uv-dl/x"
+          install -m 0755 "$RUNNER_TEMP"/uv-dl/x/uv-*.data/scripts/uv "$RUNNER_TEMP/uv-bin/uv"
+          "$RUNNER_TEMP/uv-bin/uv" --version
+
+      - name: Install SkillSpector dependencies (uv.lock hashes) and wheel (sha256 verified)
+        env:
+          UV_PYTHON_DOWNLOADS: "never"
+          UV_NO_CONFIG: "1"
+        run: |
+          set -euo pipefail
+          UV="$RUNNER_TEMP/uv-bin/uv"
+          export UV_CACHE_DIR="$RUNNER_TEMP/uv-cache"
+          export UV_PROJECT_ENVIRONMENT="$VENV_DIR"
+          sudo mkdir -p "$(dirname "$VENV_DIR")"
+          sudo chown "$(id -u):$(id -g)" "$(dirname "$VENV_DIR")"
+          # Dependencies only, exactly as locked (sha256 checked), no dev group,
+          # no extras, no source builds, no project build.
+          "$UV" sync --directory "$RUNNER_TEMP/ss-src" --frozen --no-dev \
+            --no-install-project --no-build --python /usr/bin/python3.12 --link-mode copy
+          # SkillSpector itself: the PyPI wheel, identical to src/skillspector at the tag.
+          curl -fsSL --proto '=https' -o "$RUNNER_TEMP/skillspector-2.14.0-py3-none-any.whl" "$SS_WHEEL_URL"
+          echo "$SS_WHEEL_SHA256  $RUNNER_TEMP/skillspector-2.14.0-py3-none-any.whl" | sha256sum -c -
+          "$UV" pip install --python "$VENV_DIR/bin/python" --no-deps --no-build --offline \
+            "$RUNNER_TEMP/skillspector-2.14.0-py3-none-any.whl"
+          "$UV" pip show --python "$VENV_DIR/bin/python" skillspector | grep -E '^(Name|Version):'
+          sudo chown -R root:root "$(dirname "$VENV_DIR")"
+          sudo chmod -R a+rX,go-w "$(dirname "$VENV_DIR")"
+
+      - name: Download OSV snapshots (PyPI, npm)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/osv-db/PyPI" "$RUNNER_TEMP/osv-db/npm"
+          for eco in PyPI npm; do
+            curl -fsSL --proto '=https' -o "$RUNNER_TEMP/osv-db/$eco/all.zip" "$OSV_BASE_URL/$eco/all.zip"
+          done
+          python3.12 -I - "$RUNNER_TEMP/osv-db" > "$RUNNER_TEMP/osv-meta.json" <<'PY'
+          import datetime, hashlib, json, os, sys
+          root = sys.argv[1]
+          out = {"fetched_at": datetime.datetime.now(datetime.timezone.utc).isoformat()}
+          for eco in ("PyPI", "npm"):
+              p = os.path.join(root, eco, "all.zip")
+              h = hashlib.sha256()
+              with open(p, "rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              out[eco] = {"bytes": os.path.getsize(p), "sha256": h.hexdigest()}
+          print(json.dumps(out, separators=(",", ":")))
+          PY
+          cat "$RUNNER_TEMP/osv-meta.json"
+
+      - name: Stage read-only inputs and the unprivileged scan user
+        env:
+          INPUT_TARGET_SUBDIR: ${{ inputs.target_subdir }}
+        run: |
+          set -euo pipefail
+          SRC="$RUNNER_TEMP/target-fetch"
+          if [ -n "$INPUT_TARGET_SUBDIR" ]; then
+            # The subdirectory must be a real directory inside the fetch, with no symlinked component.
+            python3.12 -I - "$SRC" "$INPUT_TARGET_SUBDIR" <<'PY'
+          import os, sys
+          root, sub = os.path.realpath(sys.argv[1]), sys.argv[2]
+          cur = root
+          for part in sub.split("/"):
+              cur = os.path.join(cur, part)
+              if os.path.islink(cur) or not os.path.isdir(cur):
+                  sys.exit("target_subdir is not a plain directory inside the target")
+          if not os.path.realpath(cur).startswith(root + os.sep):
+              sys.exit("target_subdir escapes the target")
+          PY
+            SRC="$SRC/$INPUT_TARGET_SUBDIR"
+          fi
+          sudo useradd --system --no-create-home --shell /usr/sbin/nologin "$SCAN_USER"
+          sudo rm -rf "$STAGE"
+          sudo mkdir -p "$STAGE/target" "$STAGE/osv-db" "$STAGE/home" "$STAGE/out"
+          tar -C "$SRC" --exclude='.git' -cf - . | sudo tar -C "$STAGE/target" -xf -
+          # Do not hand symlinks to the scanner; record how many were dropped.
+          SYMLINKS="$(sudo find "$STAGE/target" -type l | wc -l)"
+          sudo find "$STAGE/target" -type l -delete
+          sudo cp -a "$RUNNER_TEMP/osv-db/." "$STAGE/osv-db/"
+          sudo chown -R root:root "$STAGE/target" "$STAGE/osv-db"
+          sudo chmod -R a+rX,go-w "$STAGE/target" "$STAGE/osv-db"
+          sudo chown "$SCAN_USER:$SCAN_USER" "$STAGE/home" "$STAGE/out"
+          sudo chmod 700 "$STAGE/home"
+          FILES="$(sudo find "$STAGE/target" -type f | wc -l)"
+          jq -n --argjson files "$FILES" --argjson dropped_symlinks "$SYMLINKS" \
+            '{staged_files: $files, dropped_symlinks: $dropped_symlinks}' | tee "$RUNNER_TEMP/stage-meta.json"
+
+      - name: Prove the scan namespace has no network (fail closed)
+        run: |
+          set -euo pipefail
+          PROBE='
+          import json, socket
+          res = {}
+          try:
+              socket.getaddrinfo("api.osv.dev", 443)
+              res["dns"] = "resolved"
+          except Exception as e:
+              res["dns"] = "failed:" + type(e).__name__
+          for name, addr in (("tcp_1_1_1_1_443", ("1.1.1.1", 443)), ("tcp_8_8_8_8_53", ("8.8.8.8", 53))):
+              try:
+                  socket.create_connection(addr, timeout=3).close()
+                  res[name] = "connected"
+              except Exception as e:
+                  res[name] = "failed:" + type(e).__name__
+          try:
+              routes = [l for l in open("/proc/net/route").read().splitlines()[1:] if l.strip()]
+          except OSError:
+              routes = []
+          res["ipv4_routes"] = len(routes)
+          res["isolated"] = all(str(v).startswith("failed:") for k, v in res.items() if k != "ipv4_routes") and not routes
+          print(json.dumps(res, separators=(",", ":")))
+          '
+          OUT="$(sudo unshare --net -- runuser -u "$SCAN_USER" -- env -i PATH=/usr/bin:/bin /usr/bin/python3.12 -I -c "$PROBE")"
+          echo "$OUT" | tee "$RUNNER_TEMP/netns-probe.json"
+          if [ "$(echo "$OUT" | jq -r '.isolated')" != "true" ]; then
+            echo "Network namespace is NOT isolated; refusing to scan" >&2
+            exit 3
+          fi
+
+      - name: Scan offline (no network, no LLM, local OSV) under strace
+        run: |
+          set -euo pipefail
+          TRACE_DIR="$RUNNER_TEMP/strace"
+          mkdir -p "$TRACE_DIR"; chmod 700 "$TRACE_DIR"
+          SCAN_EXIT=0
+          sudo unshare --net -- strace -f -qq -e signal=none -e trace=connect -s 128 \
+            -o "$TRACE_DIR/connect.log" -u "$SCAN_USER" -- \
+            env -i PATH=/usr/bin:/bin HOME="$STAGE/home" LANG=C.UTF-8 \
+              SKILLSPECTOR_OSV_DB_PATH="$STAGE/osv-db" \
+              "$VENV_DIR/bin/skillspector" scan "$STAGE/target" \
+                --no-llm --format json --output "$STAGE/out/skillspector.json" \
+            > "$RUNNER_TEMP/scan-stdout.txt" 2> "$RUNNER_TEMP/scan-stderr.txt" || SCAN_EXIT=$?
+          sudo chown "$(id -u):$(id -g)" "$TRACE_DIR/connect.log"
+          python3.12 -I - "$TRACE_DIR/connect.log" "$SCAN_EXIT" > "$RUNNER_TEMP/connect-meta.json" <<'PY'
+          import json, re, sys
+          # Results that prove the attempt could not leave the namespace.
+          UNREACHABLE = {"ENETUNREACH", "EHOSTUNREACH", "EADDRNOTAVAIL", "EAFNOSUPPORT"}
+          RESULT = re.compile(r"\)\s*=\s*(-?\d+)(?:\s+([A-Z][A-Z0-9_]*))?")
+          inet, unix_, pending = [], 0, set()
+          def result_of(line):
+              m = RESULT.search(line)
+              if not m:
+                  return "unknown"
+              return m.group(2) or m.group(1)
+          with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+              for line in f:
+                  pid = line.split(" ", 1)[0]
+                  if "<... connect resumed>" in line:
+                      if pid in pending:
+                          pending.discard(pid)
+                          inet.append(result_of(line))
+                      continue
+                  if "connect(" not in line:
+                      continue
+                  if "AF_INET" in line:
+                      if "<unfinished ...>" in line:
+                          pending.add(pid)
+                      else:
+                          inet.append(result_of(line))
+                  elif "AF_UNIX" in line:
+                      unix_ += 1
+          inet.extend("unfinished" for _ in pending)
+          print(json.dumps({
+              "scan_exit": int(sys.argv[2]),
+              "inet_connect_attempts": len(inet),
+              "inet_connect_results": sorted(set(inet)),
+              "inet_connect_not_unreachable": sum(1 for r in inet if r not in UNREACHABLE),
+              "unix_connect_attempts": unix_,
+          }, separators=(",", ":")))
+          PY
+          cat "$RUNNER_TEMP/connect-meta.json"
+          if [ "$(jq -r '.inet_connect_not_unreachable' "$RUNNER_TEMP/connect-meta.json")" != "0" ]; then
+            echo "A network connect during the scan did not fail as unreachable" >&2
+            exit 3
+          fi
+
+      - name: Summarize (counts only)
+        env:
+          INPUT_TARGET_REPO: ${{ inputs.target_repo }}
+          INPUT_TARGET_SHA: ${{ inputs.target_sha }}
+          INPUT_TARGET_SUBDIR: ${{ inputs.target_subdir }}
+        run: |
+          set -euo pipefail
+          mkdir -p ss-out
+          if sudo test -f "$STAGE/out/skillspector.json"; then
+            sudo cp "$STAGE/out/skillspector.json" ss-out/skillspector.json
+            sudo chown "$(id -u):$(id -g)" ss-out/skillspector.json
+          fi
+          cp "$RUNNER_TEMP/scan-stdout.txt" "$RUNNER_TEMP/scan-stderr.txt" ss-out/
+          REPORT_SUMMARY='{"report":"missing"}'
+          if [ -f ss-out/skillspector.json ]; then
+            REPORT_SUMMARY="$(jq -c '{
+              top_level_keys: (keys),
+              risk_score: (.risk_score // .risk.score // null),
+              findings: ((.findings // []) | length),
+              findings_by_severity: ((.findings // []) | group_by(.severity) | map({key: (.[0].severity | tostring), value: length}) | from_entries)
+            }' ss-out/skillspector.json 2>/dev/null || echo '{"report":"unparsed"}')"
+          fi
+          jq -n \
+            --arg target_repo "$INPUT_TARGET_REPO" \
+            --arg target_sha "$INPUT_TARGET_SHA" \
+            --arg target_subdir "$INPUT_TARGET_SUBDIR" \
+            --arg skillspector_sha "$SS_SHA" \
+            --arg skillspector_wheel_sha256 "$SS_WHEEL_SHA256" \
+            --argjson osv "$(cat "$RUNNER_TEMP/osv-meta.json")" \
+            --argjson stage "$(cat "$RUNNER_TEMP/stage-meta.json")" \
+            --argjson netns_probe "$(cat "$RUNNER_TEMP/netns-probe.json")" \
+            --argjson connect "$(cat "$RUNNER_TEMP/connect-meta.json")" \
+            --argjson report "$REPORT_SUMMARY" \
+            '{
+              target: {repo: $target_repo, sha: $target_sha, subdir: $target_subdir},
+              skillspector: {version: "2.14.0", repo_sha: $skillspector_sha, wheel_sha256: $skillspector_wheel_sha256, options: ["--no-llm", "--format json", "SKILLSPECTOR_OSV_DB_PATH"]},
+              osv_snapshots: $osv,
+              stage: $stage,
+              netns_probe: $netns_probe,
+              network_during_scan: $connect,
+              report: $report
+            }' | tee ss-out/run-summary.json
+
+      - name: Upload result (1 day)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: skillspector-result
+          path: ss-out
+          if-no-files-found: ignore
+          retention-days: 1
